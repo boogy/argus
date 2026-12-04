@@ -5,6 +5,38 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-04
+
+Fix for repeated macOS notifications. On hosts where Codex re-serialised its
+config, argus re-registered its LaunchAgent every hour, and macOS showed
+"argus can run in the background" each time.
+
+### 🐛 Fixes
+* **codex:** read an `[otel]` block in sub-table form (#40). Codex can expand
+  the inline `exporter` argus writes into `[otel.exporter.otlp-http]`.
+  `check` read the table without its sub-tables, reported codex as
+  `otel does not carry the endpoint`, and self-heal re-ran install every
+  interval without fixing it. Uninstall now also removes a nested block.
+* **daemon:** do not rewrite or reload an unchanged service unit (#40).
+  Install wrote the LaunchAgent plist and ran `launchctl bootout`/`bootstrap`
+  on every run, and macOS re-registered the job each time. A unit that is
+  already current is now left alone.
+
+### 🔧 CI / Build
+* satisfy clippy `needless_bool` on Windows with Rust 1.100 (#40)
+* bump `sigstore/cosign-installer` 4.1.2 → 4.1.3 and `softprops/action-gh-release` (#35)
+* bump actions-rust-lang/setup-rust-toolchain (#33) ([6732ed1](https://github.com/boogy/argus/commit/6732ed1e5d3f931d96743f52af657a6cda992c25))
+* bump Swatinem/rust-cache (#29) ([3361d92](https://github.com/boogy/argus/commit/3361d92ba073dcfa73b72377af9e117b557bdc44))
+
+### 📦 Dependencies
+* bump the cargo-minor-patch group with 7 updates — anyhow 1.0.105, clap 4.6.10, flate2 1.1.11, interprocess 2.4.11, regex 1.13.2, sha2 0.11.3, uuid 1.29.3 (#39)
+* bump rusqlite (#34) ([7e115e3](https://github.com/boogy/argus/commit/7e115e35aaf2c366204425b3eda35e8427ae9336))
+* bump rusqlite from 0.40.2 to 0.41.0 (#32) ([14c651e](https://github.com/boogy/argus/commit/14c651e8512b06a48cb886da5a21212304f538c3))
+* bump the cargo-minor-patch group with 3 updates (#31) ([5ccb619](https://github.com/boogy/argus/commit/5ccb6197730612c20b88943d4e5d470d08ed93fe))
+* bump the cargo-minor-patch group with 3 updates (#30) ([bb9133c](https://github.com/boogy/argus/commit/bb9133c45290bbe62cc8e15fa7372f10de1891f8))
+
+**Full Changelog**: https://github.com/boogy/argus/compare/v0.8.1...v0.8.2
+
 ## [0.8.1] - 2026-10-21
 
 Security fix. Eight eMudhra intermediate CAs have recoverable private keys
