@@ -908,13 +908,18 @@ pub fn install(home: &Path, dry_run: bool) -> Result<()> {
     // its first agent tomorrow needs the daemon that was already running today.
     let env = crate::detect::Env::host(home);
     let svc = crate::service::artifact(&env, &install_path());
+    // An unchanged unit is not reloaded: self-heal re-runs install, and on
+    // macOS a bootout/bootstrap re-registers the job with Background Task
+    // Management, which can notify the user again. A daemon that stopped is
+    // still brought back by KeepAlive and the shim's autospawn.
+    let unit_current = owned_file_is_current(&svc);
     apply_all(
         std::slice::from_ref(&svc),
         "argus daemon",
         dry_run,
         &mut failures,
     );
-    if !dry_run {
+    if !dry_run && !unit_current {
         crate::service::activate(&env);
     }
     into_result(failures)
@@ -1391,6 +1396,9 @@ pub(crate) fn apply(artifact: &Artifact, display: &str, dry_run: bool) -> Result
             println!("wired {display} hooks in {}", path.display());
         }
         Artifact::OwnedFile { path, contents, .. } => {
+            if owned_file_is_current(artifact) {
+                return Ok(());
+            }
             if dry_run {
                 println!("[dry-run] would write {}", path.display());
                 return Ok(());
@@ -1600,7 +1608,7 @@ pub(crate) fn revert(artifact: &Artifact) -> Result<()> {
                 let ours = match e.retired_argv {
                     Some(tail) => argv_ends_with(doc.get(e.key), tail),
                     None => doc.get(e.key).is_some_and(|item| {
-                        let s = item.to_string();
+                        let s = render_toml_key(e.key, item);
                         e.ours_markers.iter().any(|m| s.contains(m.as_str()))
                     }),
                 };
@@ -1828,7 +1836,7 @@ pub(crate) fn verify(artifact: &Artifact) -> std::result::Result<(), String> {
                 let Some(item) = doc.get(e.key) else {
                     return Err(format!("{} missing from {}", e.key, path.display()));
                 };
-                let s = item.to_string();
+                let s = render_toml_key(e.key, item);
                 if e.must_carry.is_empty() {
                     if !e.ours_markers.iter().any(|m| s.contains(m.as_str())) {
                         return Err(format!("{} no longer points at argus", e.key));
@@ -1962,6 +1970,32 @@ fn clear_squatter(path: &Path) -> Result<()> {
         std::fs::remove_file(path)?;
     }
     Ok(())
+}
+
+/// Whether an owned file already holds exactly what install would write.
+///
+/// The daemon's self-heal re-runs install, so a write that changes nothing is
+/// not free: on macOS a replaced LaunchAgent plist is re-registered with
+/// Background Task Management, which can show the user a fresh "can run in
+/// the background" notification every interval.
+pub(crate) fn owned_file_is_current(artifact: &Artifact) -> bool {
+    match artifact {
+        Artifact::OwnedFile { path, contents, .. } => {
+            std::fs::read(path).is_ok_and(|b| b == contents.as_bytes())
+        }
+        _ => false,
+    }
+}
+
+/// A TOML key rendered with its sub-tables.
+///
+/// `Item::to_string` on a table renders only its own key/values, so an
+/// `[otel]` whose `exporter` sits in `[otel.exporter.otlp-http]` — the form
+/// Codex can re-serialise it into — would read as carrying no endpoint.
+fn render_toml_key(key: &str, item: &toml_edit::Item) -> String {
+    let mut one = toml_edit::DocumentMut::new();
+    one.insert(key, item.clone());
+    one.to_string()
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
@@ -3839,6 +3873,84 @@ mod tests {
         let err = verify(&artifact(none_known)).unwrap_err();
         assert!(err.contains("still carries"), "{err}");
         assert!(!err.contains(ours), "{err}");
+    }
+
+    /// Codex re-serialises its own `config.toml` and can expand the inline
+    /// `exporter` argus writes into `[otel.exporter.otlp-http]` sub-tables.
+    /// The wiring is unchanged, so check must pass and uninstall must still
+    /// recognise the block as ours. Before, a nested block read as BROKEN, and
+    /// self-heal re-ran install every interval without fixing it.
+    #[test]
+    fn a_codex_otel_block_in_sub_table_form_is_still_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let endpoint = "http://127.0.0.1:41234";
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let artifact = Artifact::TomlEdit {
+            path: path.clone(),
+            edits: vec![TomlEditOp {
+                key: "otel",
+                value: toml_edit::Item::None,
+                only_if_absent: true,
+                ours_markers: vec![endpoint.into()],
+                must_carry: vec![
+                    Required {
+                        what: format!("the endpoint {endpoint}"),
+                        needle: endpoint.into(),
+                        present: true,
+                    },
+                    Required {
+                        what: "the receiver token from this install".into(),
+                        needle: format!("Bearer {token}"),
+                        present: true,
+                    },
+                ],
+                retired_argv: None,
+            }],
+        };
+        let nested = format!(
+            "[otel]\nenvironment = \"prod\"\n\n\
+             [otel.exporter.otlp-http]\nendpoint = \"{endpoint}\"\nprotocol = \"json\"\n\n\
+             [otel.exporter.otlp-http.headers]\nauthorization = \"Bearer {token}\"\n\n\
+             [marketplaces.openai-bundled]\nsource_type = \"local\"\n"
+        );
+        std::fs::write(&path, &nested).unwrap();
+        assert_eq!(verify(&artifact), Ok(()));
+
+        revert(&artifact).unwrap();
+        let left = std::fs::read_to_string(&path).unwrap();
+        assert!(!left.contains("otel"), "uninstall left our block: {left}");
+        assert!(left.contains("[marketplaces.openai-bundled]"), "{left}");
+    }
+
+    /// The daemon's self-heal re-runs install, and macOS re-registers a
+    /// LaunchAgent whose plist is replaced — sometimes with a fresh "can run
+    /// in the background" notification. An unchanged file is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_owned_file_already_current_is_not_rewritten() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("io.argus.daemon.plist");
+        let artifact = Artifact::OwnedFile {
+            path: path.clone(),
+            contents: Cow::Borrowed("unit\n"),
+            markers: vec![],
+            commands: vec![],
+            exact: true,
+        };
+        assert!(!owned_file_is_current(&artifact));
+        apply(&artifact, "argus daemon", false).unwrap();
+        assert!(owned_file_is_current(&artifact));
+        let ino = std::fs::metadata(&path).unwrap().ino();
+
+        apply(&artifact, "argus daemon", false).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino, "rewritten");
+
+        std::fs::write(&path, "stale\n").unwrap();
+        assert!(!owned_file_is_current(&artifact));
+        apply(&artifact, "argus daemon", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "unit\n");
     }
 
     /// The stale-endpoint check above only proves the *mechanism* works; it
