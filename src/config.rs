@@ -402,6 +402,11 @@ pub struct IntegrityCfg {
     /// on one that never was. On a fleet, this belongs in the policy the user
     /// cannot edit; a local `false` then loses to it, which is the point.
     pub managed: bool,
+    /// Whether that layer was deployed with `--managed-only`, so the check
+    /// also requires each tool restricted to managed hooks. Only read when
+    /// `managed` is on. Off: the check requires the restriction absent, as
+    /// plain `install --managed` leaves it.
+    pub managed_only: bool,
     /// The sha256 the fleet expects the argus binary to have, lowercase hex.
     ///
     /// Without it, "is this the real argus" can only be answered relative to
@@ -422,6 +427,7 @@ impl Default for IntegrityCfg {
             interval_secs: 3600,
             self_heal: true,
             managed: false,
+            managed_only: false,
             binary_sha256: None,
         }
     }

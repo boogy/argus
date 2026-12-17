@@ -84,7 +84,13 @@ pub const HARNESSES: &[&dyn Harness] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     User,
-    Managed(Platform),
+    /// `only`: also restrict the tool to managed hooks (`--managed-only`), so
+    /// hooks a user adds stop running. Without it the managed layer pins only
+    /// what argus's own capture needs and requires the restriction absent.
+    Managed {
+        platform: Platform,
+        only: bool,
+    },
     Project,
 }
 
@@ -136,6 +142,9 @@ pub enum HookShape {
 pub struct TomlEditOp {
     pub key: &'static str,
     pub value: toml_edit::Item,
+    /// Require the key *absent* instead: install removes it, `check` reports
+    /// it present, and neither needs the file to exist. `value` is unused.
+    pub absent: bool,
     /// Never clobber a value the user set themselves.
     pub only_if_absent: bool,
     /// Substrings identifying an existing value as ours, for uninstall.
@@ -205,6 +214,9 @@ pub enum Artifact {
         /// file that also says `disableAllHooks` is wiring that captures
         /// nothing. `check` requires each to still hold exactly, so flipping
         /// one is a finding rather than a silent capture outage.
+        ///
+        /// A `null` value pins the key *absent*: install removes it and
+        /// `check` reports it present.
         ///
         /// A `Vec` rather than a `&'static [..]` because `serde_json::Value`
         /// cannot be constructed in a `const`.
@@ -867,6 +879,42 @@ fn is_ours(entry: &Value, source: &str) -> bool {
 // Generic install / uninstall / check
 // ---------------------------------------------------------------------------
 
+/// Whether argus's hooks for `h` are in its machine-wide hooks file here.
+///
+/// Then the tool already runs them, and an argus entry in the user's file too
+/// is every event captured twice — so the user scope leaves that file alone.
+pub(crate) fn wired_machine_wide(h: &dyn Harness) -> bool {
+    let platform = Platform::host();
+    let root = system_root(platform).path;
+    let Some(d) = managed_detection(h, &root, platform) else {
+        return false;
+    };
+    h.artifacts(
+        &d,
+        Scope::Managed {
+            platform,
+            only: false,
+        },
+    )
+    .iter()
+    .any(|a| matches!(a, Artifact::JsonHooks { path, source, .. } if has_our_hooks(path, source)))
+}
+
+fn has_our_hooks(path: &Path, source: &str) -> bool {
+    let Some(doc) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return false;
+    };
+    doc["hooks"].as_object().is_some_and(|h| {
+        h.values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|e| is_ours(e, source))
+    })
+}
+
 pub fn install(home: &Path, dry_run: bool) -> Result<()> {
     // Minted here rather than lazily inside `artifacts`, which a dry run also
     // calls: creating the token file is a write, and "would update" must not
@@ -893,12 +941,36 @@ pub fn install(home: &Path, dry_run: bool) -> Result<()> {
         // under `config_home`. What matters is that the writers are the *only*
         // thing that creates it, so a dry run — which returns before all of
         // them — still leaves the disk exactly as it found it.
-        apply_all(
-            &h.artifacts(&d, Scope::User),
-            h.display_name(),
-            dry_run,
-            &mut failures,
-        );
+        let machine_wide = wired_machine_wide(h);
+        let (dupes, rest): (Vec<_>, Vec<_>) = h
+            .artifacts(&d, Scope::User)
+            .into_iter()
+            .partition(|a| machine_wide && matches!(a, Artifact::JsonHooks { .. }));
+        for a in &dupes {
+            let Artifact::JsonHooks { path, source, .. } = a else {
+                continue;
+            };
+            if !has_our_hooks(path, source) {
+                continue;
+            }
+            if dry_run {
+                println!("[dry-run] would remove argus hooks from {}", path.display());
+                continue;
+            }
+            match revert(a) {
+                Ok(()) => println!(
+                    "removed {} hooks from {} — the machine-wide layer runs them",
+                    h.display_name(),
+                    path.display()
+                ),
+                Err(e) => {
+                    let what = format!("{}: {} — {e}", h.display_name(), path.display());
+                    eprintln!("warning: {what}");
+                    failures.push(what);
+                }
+            }
+        }
+        apply_all(&rest, h.display_name(), dry_run, &mut failures);
     }
     // The daemon's own supervisor, written whether or not a tool was detected:
     // it belongs to argus rather than to any harness, and a host that installs
@@ -1060,14 +1132,15 @@ fn escapes_managed_root(root: &Path, a: &Artifact) -> Option<String> {
 /// are all per-user — each of those accounts needs its own running
 /// daemon. A managed layer alone wires every user to a binary they can run and
 /// a daemon that is not there.
-pub fn install_managed(root: &Path, platform: Platform, dry_run: bool) -> Result<()> {
-    install_managed_in(HARNESSES, root, platform, dry_run)
+pub fn install_managed(root: &Path, platform: Platform, only: bool, dry_run: bool) -> Result<()> {
+    install_managed_in(HARNESSES, root, platform, only, dry_run)
 }
 
 fn install_managed_in(
     harnesses: &[&dyn Harness],
     root: &Path,
     platform: Platform,
+    only: bool,
     dry_run: bool,
 ) -> Result<()> {
     // Planned in full before anything is written: a refusal half-way through
@@ -1081,7 +1154,7 @@ fn install_managed_in(
         let Some(d) = managed_detection(*h, root, platform) else {
             continue;
         };
-        let artifacts = h.artifacts(&d, Scope::Managed(platform));
+        let artifacts = h.artifacts(&d, Scope::Managed { platform, only });
         if artifacts.is_empty() {
             continue;
         }
@@ -1142,7 +1215,15 @@ fn uninstall_managed_in(harnesses: &[&dyn Harness], root: &Path, platform: Platf
         let Some(d) = managed_detection(*h, root, platform) else {
             continue;
         };
-        let artifacts = h.artifacts(&d, Scope::Managed(platform));
+        // `only`, so the restriction to managed hooks goes too if it is there:
+        // each pin is removed only while it still holds the value argus writes.
+        let artifacts = h.artifacts(
+            &d,
+            Scope::Managed {
+                platform,
+                only: true,
+            },
+        );
         // The containment rule binds uninstall harder than install: reverting
         // an `OwnedFile` deletes it, so a harness answering with a user-scope
         // path here would have argus remove a file it never wrote.
@@ -1178,11 +1259,16 @@ fn uninstall_managed_in(harnesses: &[&dyn Harness], root: &Path, platform: Platf
 /// asserting the layer should be there, and a removed file is exactly the
 /// tampering this check exists to catch. Harnesses with no managed layer on
 /// this platform are still silent — they are not missing anything.
-pub fn check_managed(root: &Path, platform: Platform) -> Vec<Finding> {
-    check_managed_in(HARNESSES, root, platform)
+pub fn check_managed(root: &Path, platform: Platform, only: bool) -> Vec<Finding> {
+    check_managed_in(HARNESSES, root, platform, only)
 }
 
-fn check_managed_in(harnesses: &[&dyn Harness], root: &Path, platform: Platform) -> Vec<Finding> {
+fn check_managed_in(
+    harnesses: &[&dyn Harness],
+    root: &Path,
+    platform: Platform,
+    only: bool,
+) -> Vec<Finding> {
     // What `install --managed` baked, so `verify` below compares against the
     // same command it wrote rather than against the user-scope alias.
     let _bin = ManagedBin::set(managed_bin(root, platform));
@@ -1191,7 +1277,7 @@ fn check_managed_in(harnesses: &[&dyn Harness], root: &Path, platform: Platform)
         let Some(d) = managed_detection(*h, root, platform) else {
             continue;
         };
-        let artifacts = h.artifacts(&d, Scope::Managed(platform));
+        let artifacts = h.artifacts(&d, Scope::Managed { platform, only });
         if artifacts.is_empty() {
             continue;
         }
@@ -1383,7 +1469,11 @@ pub(crate) fn apply(artifact: &Artifact, display: &str, dry_run: bool) -> Result
             // administrator who wants a different one wants argus not to
             // write this file.
             for (key, value) in pinned {
-                doc[*key] = value.clone();
+                if value.is_null() {
+                    doc.as_object_mut().map(|o| o.remove(*key));
+                } else {
+                    doc[*key] = value.clone();
+                }
             }
             if dry_run {
                 println!("[dry-run] would update {}", path.display());
@@ -1421,6 +1511,11 @@ pub(crate) fn apply(artifact: &Artifact, display: &str, dry_run: bool) -> Result
             println!("removed a duplicate {display} at {}", path.display());
         }
         Artifact::TomlEdit { path, edits } => {
+            // Nothing to remove from a file that is not there, and no reason
+            // to create one just to say so.
+            if !path.exists() && edits.iter().all(|e| e.absent) {
+                return Ok(());
+            }
             let mut doc = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok())
@@ -1431,6 +1526,10 @@ pub(crate) fn apply(artifact: &Artifact, display: &str, dry_run: bool) -> Result
                         doc.remove(e.key);
                         println!("{display}: removed the {} argus no longer uses", e.key);
                     }
+                    continue;
+                }
+                if e.absent {
+                    doc.remove(e.key);
                     continue;
                 }
                 if e.only_if_absent && doc.contains_key(e.key) {
@@ -1638,8 +1737,24 @@ pub fn check(home: &Path) -> Vec<Finding> {
             continue;
         };
         let mut problems = Vec::new();
+        let machine_wide = wired_machine_wide(h);
         for artifact in h.artifacts(&d, Scope::User) {
-            if let Err(detail) = verify(&artifact) {
+            let result = match &artifact {
+                Artifact::JsonHooks { path, source, .. } if machine_wide => {
+                    if has_our_hooks(path, source) {
+                        Err(format!(
+                            "argus hooks in {} duplicate the machine-wide layer's — where the \
+                             tool runs both, every event is captured twice; re-run \
+                             `argus install`",
+                            path.display()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => verify(&artifact),
+            };
+            if let Err(detail) = result {
                 problems.push(detail);
             }
         }
@@ -1695,8 +1810,13 @@ pub(crate) fn verify(artifact: &Artifact) -> std::result::Result<(), String> {
             for (key, value) in pinned {
                 let found = doc.get(*key).unwrap_or(&Value::Null);
                 if found != value {
+                    let want = if value.is_null() {
+                        "absent".to_string()
+                    } else {
+                        value.to_string()
+                    };
                     return Err(format!(
-                        "{}: {key} is {found}, must be {value} — \
+                        "{}: {key} is {found}, must be {want} — \
                          hooks do not run as written otherwise",
                         path.display()
                     ));
@@ -1818,6 +1938,9 @@ pub(crate) fn verify(artifact: &Artifact) -> std::result::Result<(), String> {
         }
         Artifact::TomlEdit { path, edits } => {
             if !path.exists() {
+                if edits.iter().all(|e| e.absent) {
+                    return Ok(());
+                }
                 return Err(format!("{} missing", path.display()));
             }
             let Ok(text) = std::fs::read_to_string(path) else {
@@ -1828,6 +1951,17 @@ pub(crate) fn verify(artifact: &Artifact) -> std::result::Result<(), String> {
             };
             for e in edits {
                 if e.retired_argv.is_some() {
+                    continue;
+                }
+                if e.absent {
+                    if doc.contains_key(e.key) {
+                        return Err(format!(
+                            "{} is set in {} — hooks outside the machine-wide layer do not \
+                             run; re-run `argus install --managed`",
+                            e.key,
+                            path.display()
+                        ));
+                    }
                     continue;
                 }
                 let Some(item) = doc.get(e.key) else {
@@ -2321,9 +2455,9 @@ mod tests {
         let hs: &[&dyn Harness] = &[&stub];
         let settings = root.path().join("etc/stub/settings.json");
 
-        install_managed_in(hs, root.path(), Platform::Linux, false).unwrap();
+        install_managed_in(hs, root.path(), Platform::Linux, true, false).unwrap();
         assert!(settings.exists(), "managed settings not written");
-        let checked = check_managed_in(hs, root.path(), Platform::Linux);
+        let checked = check_managed_in(hs, root.path(), Platform::Linux, true);
         // The tool, plus the daemon supervisor the layer also carries.
         assert_eq!(checked.len(), 2);
         assert!(
@@ -2347,10 +2481,10 @@ mod tests {
         let before = listing(root.path());
         for p in [Platform::MacOS, Platform::Windows] {
             assert!(
-                check_managed_in(hs, root.path(), p).is_empty(),
+                check_managed_in(hs, root.path(), p, true).is_empty(),
                 "{p:?} reported a layer the stub never declared"
             );
-            install_managed_in(hs, root.path(), p, false).unwrap();
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
         }
         assert_eq!(
             listing(root.path()),
@@ -2359,7 +2493,7 @@ mod tests {
         );
 
         std::fs::remove_file(&settings).unwrap();
-        let after = check_managed_in(hs, root.path(), Platform::Linux);
+        let after = check_managed_in(hs, root.path(), Platform::Linux, true);
         assert_eq!(after.len(), 2);
         assert!(!after[0].ok, "a removed managed file must be BROKEN");
 
@@ -2368,13 +2502,13 @@ mod tests {
         let unit = crate::service::managed_unit(Platform::Linux, root.path());
         assert!(unit.exists(), "no managed supervisor at {}", unit.display());
         std::fs::remove_file(&unit).unwrap();
-        let after = check_managed_in(hs, root.path(), Platform::Linux);
+        let after = check_managed_in(hs, root.path(), Platform::Linux, true);
         assert!(
             !after.last().unwrap().ok,
             "a removed managed supervisor must be BROKEN: {after:?}"
         );
 
-        install_managed_in(hs, root.path(), Platform::Linux, false).unwrap();
+        install_managed_in(hs, root.path(), Platform::Linux, true, false).unwrap();
         uninstall_managed_in(hs, root.path(), Platform::Linux).unwrap();
         let text = std::fs::read_to_string(&settings).unwrap();
         assert!(
@@ -2410,7 +2544,7 @@ mod tests {
         // 077. Restored at once: it is process-global.
         #[cfg(unix)]
         let prev = unsafe { libc::umask(0o077) };
-        install_managed_in(hs, root.path(), Platform::Linux, false).unwrap();
+        install_managed_in(hs, root.path(), Platform::Linux, true, false).unwrap();
         #[cfg(unix)]
         unsafe {
             libc::umask(prev)
@@ -2450,7 +2584,7 @@ mod tests {
         );
         // …and the check that reads them back agrees, rather than reporting
         // every machine-wide host as altered.
-        let checked = check_managed_in(hs, root.path(), Platform::Linux);
+        let checked = check_managed_in(hs, root.path(), Platform::Linux, true);
         assert!(checked.iter().all(|f| f.ok), "{checked:?}");
 
         assert_eq!(
@@ -2484,7 +2618,7 @@ mod tests {
         };
         let hs: &[&dyn Harness] = &[&stub];
 
-        let err = install_managed_in(hs, root.path(), Platform::Linux, false)
+        let err = install_managed_in(hs, root.path(), Platform::Linux, true, false)
             .expect_err("deployed a binary that is not this argus");
         assert!(err.to_string().contains("not this argus"), "{err}");
         assert!(
@@ -2536,7 +2670,7 @@ mod tests {
         };
         let hs: &[&dyn Harness] = &[&stub];
 
-        let err = install_managed_in(hs, root.path(), Platform::Linux, false)
+        let err = install_managed_in(hs, root.path(), Platform::Linux, true, false)
             .expect_err("wrote a user-scope path under --managed");
         assert!(err.to_string().contains("outside the machine-wide layer"));
         assert!(!escape.exists(), "refused, yet the file was written anyway");
@@ -2549,7 +2683,7 @@ mod tests {
             .expect_err("reverted a user-scope path under --managed");
         assert!(escape.exists());
 
-        let reported = check_managed_in(hs, root.path(), Platform::Linux);
+        let reported = check_managed_in(hs, root.path(), Platform::Linux, true);
         assert_eq!(reported.len(), 2);
         assert!(!reported[0].ok);
         assert!(
@@ -2571,7 +2705,13 @@ mod tests {
                 let Some(d) = managed_detection(*h, root.path(), *p) else {
                     continue;
                 };
-                for a in h.artifacts(&d, Scope::Managed(*p)) {
+                for a in h.artifacts(
+                    &d,
+                    Scope::Managed {
+                        platform: *p,
+                        only: true,
+                    },
+                ) {
                     assert!(
                         escapes_managed_root(root.path(), &a).is_none(),
                         "{} on {p:?} escapes: {}",
@@ -2621,7 +2761,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let file = root.path().join(rel).join("managed-settings.json");
 
-            install_managed_in(hs, root.path(), p, false).unwrap();
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
             assert!(file.exists(), "{p:?}: nothing at {}", file.display());
             let doc: Value =
                 serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -2629,7 +2769,7 @@ mod tests {
             assert_eq!(doc["allowManagedHooksOnly"], json!(true), "{p:?}");
             assert!(doc["hooks"]["SessionStart"].is_array(), "{p:?}");
 
-            let checked = check_managed_in(hs, root.path(), p);
+            let checked = check_managed_in(hs, root.path(), p, true);
             assert_eq!(checked.len(), 2, "{p:?}: {checked:?}");
             assert!(checked.iter().all(|f| f.ok), "{p:?}: {checked:?}");
             assert_eq!(checked[0].tool, "claude-code (managed)");
@@ -2668,7 +2808,7 @@ mod tests {
             .path()
             .join("etc/claude-code")
             .join("managed-settings.json");
-        install_managed_in(hs, root.path(), Platform::Linux, false).unwrap();
+        install_managed_in(hs, root.path(), Platform::Linux, true, false).unwrap();
 
         // Each of the three ways the pin stops holding: turned off, turned on,
         // and quietly deleted — the last being what a hand-edit looks like.
@@ -2690,7 +2830,7 @@ mod tests {
             }
             std::fs::write(&file, doc.to_string()).unwrap();
 
-            let f = check_managed_in(hs, root.path(), Platform::Linux);
+            let f = check_managed_in(hs, root.path(), Platform::Linux, true);
             assert_eq!(f.len(), 2);
             assert!(!f[0].ok, "{key}={bad:?} was accepted as healthy");
             assert!(
@@ -2699,8 +2839,8 @@ mod tests {
                 f[0].detail
             );
             // Re-running the install is the documented repair.
-            install_managed_in(hs, root.path(), Platform::Linux, false).unwrap();
-            assert!(check_managed_in(hs, root.path(), Platform::Linux)[0].ok);
+            install_managed_in(hs, root.path(), Platform::Linux, true, false).unwrap();
+            assert!(check_managed_in(hs, root.path(), Platform::Linux, true)[0].ok);
         }
         unsafe { std::env::remove_var(BIN_ENV) };
     }
@@ -2747,7 +2887,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let file = root.path().join(rel).join("hooks.json");
 
-            install_managed_in(hs, root.path(), p, false).unwrap();
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
             let doc: Value =
                 serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             assert_eq!(doc["version"], json!(1), "{p:?}");
@@ -2763,7 +2903,7 @@ mod tests {
             );
             assert!(entry.get("failClosed").is_none() && entry.get("matcher").is_none());
 
-            let checked = check_managed_in(hs, root.path(), p);
+            let checked = check_managed_in(hs, root.path(), p, true);
             assert!(checked.iter().all(|f| f.ok), "{p:?}: {checked:?}");
 
             uninstall_managed_in(hs, root.path(), p).unwrap();
@@ -2808,7 +2948,13 @@ mod tests {
             let order: Vec<PathBuf> = {
                 let d = managed_detection(hs[0], root.path(), p).unwrap();
                 hs[0]
-                    .artifacts(&d, Scope::Managed(p))
+                    .artifacts(
+                        &d,
+                        Scope::Managed {
+                            platform: p,
+                            only: true,
+                        },
+                    )
                     .iter()
                     .map(|a| artifact_path(a).to_path_buf())
                     .collect()
@@ -2816,7 +2962,7 @@ mod tests {
             assert_eq!(order[0], hooks, "{p:?}: hooks are not written first");
             assert_eq!(order.last().unwrap(), &requirements, "{p:?}");
 
-            install_managed_in(hs, root.path(), p, false).unwrap();
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
             let cfg = std::fs::read_to_string(&config).unwrap();
             assert!(cfg.contains(key), "{p:?}: {key} missing from {cfg}");
             assert!(
@@ -2835,7 +2981,7 @@ mod tests {
             assert!(!cfg.contains("otel") && !cfg.contains("notify"), "{p:?}");
             assert!(hooks.exists(), "{p:?}: no hooks at {}", hooks.display());
 
-            let checked = check_managed_in(hs, root.path(), p);
+            let checked = check_managed_in(hs, root.path(), p, true);
             assert_eq!(checked.len(), 2, "{p:?}: {checked:?}");
             assert!(checked.iter().all(|f| f.ok), "{p:?}: {checked:?}");
 
@@ -2845,7 +2991,7 @@ mod tests {
             for victim in [&hooks, &config, &requirements] {
                 let saved = std::fs::read_to_string(victim).unwrap();
                 std::fs::remove_file(victim).unwrap();
-                let f = check_managed_in(hs, root.path(), p);
+                let f = check_managed_in(hs, root.path(), p, true);
                 assert!(
                     !f[0].ok,
                     "{p:?}: removing {} was accepted",
@@ -2853,29 +2999,32 @@ mod tests {
                 );
                 std::fs::write(victim, saved).unwrap();
             }
-            assert!(check_managed_in(hs, root.path(), p)[0].ok, "{p:?}");
+            assert!(check_managed_in(hs, root.path(), p, true)[0].ok, "{p:?}");
 
             // Flipping the enforcement flag leaves every file in place and
             // every hook entry intact, and still has to read as broken.
             std::fs::write(&requirements, "allow_managed_hooks_only = false\n").unwrap();
-            assert!(!check_managed_in(hs, root.path(), p)[0].ok, "{p:?}");
+            assert!(!check_managed_in(hs, root.path(), p, true)[0].ok, "{p:?}");
             // Re-running the install is the repair, as it is for Claude Code's
             // pinned settings.
-            install_managed_in(hs, root.path(), p, false).unwrap();
-            assert!(check_managed_in(hs, root.path(), p)[0].ok, "{p:?}");
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
+            assert!(check_managed_in(hs, root.path(), p, true)[0].ok, "{p:?}");
 
             // An administrator's own managed hooks directory is their content,
             // not argus's to overwrite: it survives, and is reported instead.
             std::fs::write(&config, format!("[hooks]\n{key} = \"/opt/theirs\"\n")).unwrap();
-            install_managed_in(hs, root.path(), p, false).unwrap();
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
             let cfg = std::fs::read_to_string(&config).unwrap();
             assert!(
                 cfg.contains("/opt/theirs"),
                 "{p:?}: clobbered their hooks: {cfg}"
             );
-            assert!(!check_managed_in(hs, root.path(), p)[0].ok, "{p:?}: {cfg}");
+            assert!(
+                !check_managed_in(hs, root.path(), p, true)[0].ok,
+                "{p:?}: {cfg}"
+            );
             std::fs::remove_file(&config).unwrap();
-            install_managed_in(hs, root.path(), p, false).unwrap();
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
 
             uninstall_managed_in(hs, root.path(), p).unwrap();
             assert!(
@@ -2888,6 +3037,107 @@ mod tests {
                     .contains("allow_managed_hooks_only"),
                 "{p:?}: left Codex running managed hooks only, with none left"
             );
+        }
+        unsafe { std::env::remove_var(BIN_ENV) };
+    }
+
+    /// Plain `--managed`: argus's hooks run machine-wide (Codex runs them
+    /// without `/hooks` trust) and the hooks a user adds keep running. So the
+    /// restriction to managed hooks is never written, is removed when an
+    /// earlier `--managed-only` left it, and is a finding if it comes back.
+    #[test]
+    fn plain_managed_leaves_the_users_own_hooks_running() {
+        let bin = tempfile::tempdir().unwrap();
+        let exe = fake_argus(bin.path(), "argus");
+        unsafe { std::env::set_var(BIN_ENV, &exe) };
+        let hs: &[&dyn Harness] = &[
+            &crate::harness::claude_code::ClaudeCode,
+            &crate::harness::codex::Codex,
+        ];
+        for (p, claude, codex) in [
+            (
+                Platform::MacOS,
+                "Library/Application Support/ClaudeCode",
+                "etc/codex",
+            ),
+            (Platform::Linux, "etc/claude-code", "etc/codex"),
+            (
+                Platform::Windows,
+                "Program Files/ClaudeCode",
+                "ProgramData/OpenAI/Codex",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let settings = root.path().join(claude).join("managed-settings.json");
+            let requirements = root.path().join(codex).join("requirements.toml");
+            let doc = || -> Value {
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap()
+            };
+            let req = || std::fs::read_to_string(&requirements).unwrap_or_default();
+            let healthy = |only: bool| {
+                let f = check_managed_in(hs, root.path(), p, only);
+                f.iter().all(|f| f.ok)
+            };
+
+            install_managed_in(hs, root.path(), p, false, false).unwrap();
+            assert_eq!(doc()["disableAllHooks"], json!(false), "{p:?}");
+            assert!(doc().get("allowManagedHooksOnly").is_none(), "{p:?}");
+            assert!(doc()["hooks"]["SessionStart"].is_array(), "{p:?}");
+            assert!(
+                !requirements.exists(),
+                "{p:?}: a requirements.toml with nothing to require"
+            );
+            assert!(root.path().join(codex).join("hooks/hooks.json").exists());
+            assert!(healthy(false), "{p:?}");
+            assert!(
+                !healthy(true),
+                "{p:?}: --managed-only accepted a plain layer"
+            );
+
+            // From `--managed-only` back to `--managed`: the re-install is
+            // the whole migration, with no uninstall in between.
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
+            assert_eq!(doc()["allowManagedHooksOnly"], json!(true), "{p:?}");
+            assert!(req().contains("allow_managed_hooks_only"), "{p:?}");
+            assert!(healthy(true), "{p:?}");
+            assert!(
+                !healthy(false),
+                "{p:?}: a restriction --managed must not accept"
+            );
+            install_managed_in(hs, root.path(), p, false, false).unwrap();
+            assert!(doc().get("allowManagedHooksOnly").is_none(), "{p:?}");
+            assert!(!req().contains("allow_managed_hooks_only"), "{p:?}");
+            assert!(healthy(false), "{p:?}");
+
+            // Added back by hand, in either file, it is a finding that names it.
+            std::fs::write(&requirements, "allow_managed_hooks_only = true\n").unwrap();
+            let f = check_managed_in(hs, root.path(), p, false);
+            assert!(
+                f.iter()
+                    .any(|f| !f.ok && f.detail.contains("allow_managed_hooks_only")),
+                "{p:?}: {f:?}"
+            );
+            install_managed_in(hs, root.path(), p, false, false).unwrap();
+            let mut d = doc();
+            d["allowManagedHooksOnly"] = json!(true);
+            std::fs::write(&settings, d.to_string()).unwrap();
+            let f = check_managed_in(hs, root.path(), p, false);
+            assert!(
+                f.iter()
+                    .any(|f| !f.ok && f.detail.contains("allowManagedHooksOnly")),
+                "{p:?}: {f:?}"
+            );
+
+            // Uninstall takes the restriction too, whichever mode left it.
+            install_managed_in(hs, root.path(), p, true, false).unwrap();
+            uninstall_managed_in(hs, root.path(), p).unwrap();
+            assert!(
+                !std::fs::read_to_string(&settings)
+                    .unwrap()
+                    .contains("argus")
+            );
+            assert!(doc().get("allowManagedHooksOnly").is_none(), "{p:?}");
+            assert!(!req().contains("allow_managed_hooks_only"), "{p:?}");
         }
         unsafe { std::env::remove_var(BIN_ENV) };
     }
@@ -2936,7 +3186,7 @@ mod tests {
             .path()
             .join("etc/claude-code")
             .join("managed-settings.json");
-        install_managed_in(hs, root.path(), Platform::Linux, false).unwrap();
+        install_managed_in(hs, root.path(), Platform::Linux, true, false).unwrap();
 
         let mut doc: Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -3699,6 +3949,7 @@ mod tests {
                 key: "otel",
                 // `value` is install-only; verification reads what is on disk.
                 value: toml_edit::Item::None,
+                absent: false,
                 only_if_absent: true,
                 ours_markers: vec!["127.0.0.1".into()],
                 must_carry: vec![],
@@ -3729,6 +3980,7 @@ mod tests {
             edits: vec![TomlEditOp {
                 key: "notify",
                 value: toml_edit::Item::None,
+                absent: false,
                 only_if_absent: true,
                 ours_markers: vec![],
                 must_carry: vec![],
@@ -3779,6 +4031,7 @@ mod tests {
             edits: vec![TomlEditOp {
                 key: "otel",
                 value: toml_edit::Item::None,
+                absent: false,
                 only_if_absent: true,
                 // Deliberately still a marker, as it is in the real harness.
                 ours_markers: vec!["http://127.0.0.1:4327".into()],
@@ -3822,6 +4075,7 @@ mod tests {
             edits: vec![TomlEditOp {
                 key: "otel",
                 value: toml_edit::Item::None,
+                absent: false,
                 only_if_absent: true,
                 ours_markers: vec!["http://127.0.0.1:41234".into()],
                 must_carry: required,
@@ -3888,6 +4142,7 @@ mod tests {
             edits: vec![TomlEditOp {
                 key: "otel",
                 value: toml_edit::Item::None,
+                absent: false,
                 only_if_absent: true,
                 ours_markers: vec![endpoint.into()],
                 must_carry: vec![

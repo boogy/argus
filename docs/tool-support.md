@@ -124,7 +124,8 @@ wired; see [Cursor hooks not wired](telemetry-gaps.md#cursor-hooks-not-wired).
 
 **Codex** is wired two ways at once: its hooks system
 (`~/.codex/hooks.json`, Claude-compatible payloads, including `Stop` for turn
-completion — note new hooks need one-time trust via `/hooks` inside Codex),
+completion — note new hooks need one-time trust via `/hooks` inside Codex,
+except hooks from the machine-wide layer that `install --managed` writes),
 and OTLP logs (`[otel]` in `config.toml`),
 which carry the prompt, each tool decision and result, the session start and
 the model in use. The token counts and cost of a turn are not among them,

@@ -376,6 +376,9 @@ interval_secs = 3600
 # missing managed artifact is tampering on a host wired that way and pure noise
 # on one that never was.
 managed = true
+# true where the layer was installed with --managed-only, so the check also
+# requires that only managed hooks run.
+managed_only = false
 # sha256 of the release you deployed, lowercase hex. Without it, "is this the
 # real argus" is answered relative to the binary asking.
 binary_sha256 = "…"
