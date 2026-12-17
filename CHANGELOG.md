@@ -5,6 +5,47 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-17
+
+Machine-wide install that keeps the user's own hooks. `install --managed` no
+longer stops the hooks that users add. The old behavior moves to the new
+`--managed-only` flag. With either flag, Codex runs argus's hooks without the
+one-time `/hooks` approval.
+
+### ✨ Features
+* **managed:** add `install --managed-only` (#44). It writes the restriction to
+  managed hooks (Claude Code `allowManagedHooksOnly`, Codex
+  `allow_managed_hooks_only`) that `--managed` wrote before.
+* **managed:** `install --managed` keeps the user's own hooks running (#44). It
+  does not write the restriction, and it removes one that an earlier install
+  left. Run the install again to change the mode.
+* **managed:** `check --managed-only` and `[integrity] managed_only` verify a
+  layer installed with `--managed-only` (#44). `check --managed` now requires
+  the restriction to be absent.
+* **install:** the user install removes argus's entries from a user hook file
+  when the machine-wide layer already runs them (#44). Thus a tool that runs
+  both layers does not record each event two times. The user's own hooks,
+  Codex `[otel]` and the tools with no machine-wide layer stay as they are.
+  `check` reports argus entries that stay in both layers.
+
+### ⚠️ Upgrade notes
+* A host installed with `--managed` keeps the restriction until you run
+  `install --managed` again. After that, the user's own hooks run.
+* To keep the old behavior, use `install --managed-only` and set
+  `[integrity] managed_only = true`. Until then, `check --managed` reports the
+  restriction as drift.
+* `--policy` now needs `--managed` or `--managed-only`.
+
+### 🔧 CI / Build
+* bump `sigstore/cosign-installer` 4.1.3 → 4.1.4 and `softprops/action-gh-release` 3.0.4 → 3.0.5 (#35)
+
+### 📦 Dependencies
+* bump `windows-sys` 0.61.2 → 0.101.0 (#43)
+* bump `rusqlite` 0.41.1 → 0.43.0 (#42)
+* bump `serde_json` 1.0.154 → 1.0.157 (#41)
+
+**Full Changelog**: https://github.com/boogy/argus/compare/v0.8.2...v0.9.0
+
 ## [0.8.2] - 2026-12-04
 
 Fix for repeated macOS notifications. On hosts where Codex re-serialised its
