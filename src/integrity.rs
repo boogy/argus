@@ -245,7 +245,7 @@ pub fn check_and_report(
     do_config: bool,
     expected_remote_url: Option<&str>,
     project: Option<&Path>,
-    managed: bool,
+    managed: Option<bool>,
 ) -> bool {
     let mut findings = Vec::new();
     if do_hooks {
@@ -279,10 +279,12 @@ pub fn check_and_report(
         // Also additive: a machine-wide layer runs alongside whatever each
         // user has, and needs no privilege to *read*, so any monitoring agent
         // can poll it.
-        if managed {
+        // `Some(only)`: `only` is `--managed-only`, which also requires the
+        // restriction to managed hooks.
+        if let Some(only) = managed {
             let platform = crate::detect::Platform::host();
             let root = crate::harness::system_root(platform);
-            let m = crate::harness::check_managed(&root.path, platform);
+            let m = crate::harness::check_managed(&root.path, platform, only);
             if m.is_empty() {
                 println!("hooks: ok (no machine-wide layer on this platform)");
             }
@@ -366,7 +368,11 @@ fn check_all(cfg: &Config) -> Vec<Finding> {
     if cfg.integrity.managed {
         let platform = crate::detect::Platform::host();
         let root = crate::harness::system_root(platform);
-        findings.extend(crate::harness::check_managed(&root.path, platform));
+        findings.extend(crate::harness::check_managed(
+            &root.path,
+            platform,
+            cfg.integrity.managed_only,
+        ));
     }
     findings
 }
@@ -663,7 +669,7 @@ mod tests {
             std::env::set_var("ARGUS_HOME", home.path());
         }
         assert!(
-            check_and_report(true, false, None, None, false),
+            check_and_report(true, false, None, None, None),
             "fully wired => true"
         );
         // strip one hook, as a tampering developer would
@@ -673,7 +679,7 @@ mod tests {
         doc["hooks"]["PreToolUse"] = serde_json::json!([]);
         std::fs::write(&path, doc.to_string()).unwrap();
         assert!(
-            !check_and_report(true, false, None, None, false),
+            !check_and_report(true, false, None, None, None),
             "broken wiring => false"
         );
         unsafe {
@@ -693,22 +699,10 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         // Nothing wired here yet: silent, so every checkout on the machine
         // isn't a failure.
-        assert!(check_and_report(
-            true,
-            false,
-            None,
-            Some(repo.path()),
-            false
-        ));
+        assert!(check_and_report(true, false, None, Some(repo.path()), None));
 
         crate::harness::install_project(repo.path(), false).unwrap();
-        assert!(check_and_report(
-            true,
-            false,
-            None,
-            Some(repo.path()),
-            false
-        ));
+        assert!(check_and_report(true, false, None, Some(repo.path()), None));
 
         let path = repo.path().join(".codex/hooks.json");
         let mut doc: serde_json::Value =
@@ -720,7 +714,7 @@ mod tests {
             false,
             None,
             Some(repo.path()),
-            false
+            None
         ));
         unsafe {
             std::env::remove_var("ARGUS_HOME");

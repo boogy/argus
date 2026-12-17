@@ -92,7 +92,10 @@ const NOTIFY_TAIL: &[&str] = &["hook", "--source", "codex"];
 /// 2. `config.toml` — `[hooks] managed_dir` pointing at that directory.
 ///    Windows spells the same setting `windows_managed_dir`, and the binary
 ///    reports the two as conflicting, so exactly one is written per platform.
-/// 3. `requirements.toml` — `allow_managed_hooks_only = true`.
+/// 3. `requirements.toml` — `allow_managed_hooks_only = true`, only for
+///    `--managed-only`. Plain `--managed` requires the key absent instead and
+///    removes it: Codex runs managed hooks without `/hooks` trust either way,
+///    and without the key the hooks a user adds still run beside argus's.
 ///
 /// What is deliberately *not* written is the user layer's `[otel]`. It
 /// carries this install's receiver token, and the daemon, socket
@@ -107,7 +110,7 @@ const NOTIFY_TAIL: &[&str] = &["hook", "--source", "codex"];
 /// config-load failure for every user on the machine — a worse outcome than
 /// the gap. The gap is covered from the other side: [`Codex::kill_switches`]
 /// reports `[features] hooks = false` wherever someone sets it.
-fn managed_artifacts(d: &Detection, platform: Platform) -> Vec<Artifact> {
+fn managed_artifacts(d: &Detection, platform: Platform, only: bool) -> Vec<Artifact> {
     let hooks_dir = d.config_home.join("hooks");
     let key = match platform {
         Platform::Windows => "windows_managed_dir",
@@ -129,6 +132,7 @@ fn managed_artifacts(d: &Detection, platform: Platform) -> Vec<Artifact> {
             edits: vec![TomlEditOp {
                 key: "hooks",
                 value: toml_edit::Item::Table(hooks),
+                absent: false,
                 only_if_absent: true,
                 ours_markers: vec![hooks_dir.to_string_lossy().into_owned()],
                 must_carry: vec![Required {
@@ -141,24 +145,39 @@ fn managed_artifacts(d: &Detection, platform: Platform) -> Vec<Artifact> {
         },
         Artifact::TomlEdit {
             path: d.config_home.join("requirements.toml"),
-            edits: vec![TomlEditOp {
-                key: "allow_managed_hooks_only",
-                value: toml_edit::value(true),
-                // The one edit here that overwrites. (2) is an administrator's
-                // own content — a `managed_dir` already pointing somewhere is
-                // *their* hooks directory, and clobbering it would break hooks
-                // argus knows nothing about, so it is left alone and reported.
-                // This is argus's enforcement pin, and re-running the install
-                // is the documented repair for finding it flipped, exactly as
-                // it is for Claude Code's pinned settings.
-                only_if_absent: false,
-                ours_markers: vec!["true".to_string()],
-                must_carry: vec![Required {
-                    what: "allow_managed_hooks_only = true".into(),
-                    needle: "true".into(),
-                    present: true,
-                }],
-                retired_argv: None,
+            edits: vec![if !only {
+                // Must be absent: removed on install, a finding on check, and
+                // never a reason to create the file.
+                TomlEditOp {
+                    key: "allow_managed_hooks_only",
+                    value: toml_edit::Item::None,
+                    absent: true,
+                    only_if_absent: false,
+                    ours_markers: Vec::new(),
+                    must_carry: Vec::new(),
+                    retired_argv: None,
+                }
+            } else {
+                TomlEditOp {
+                    key: "allow_managed_hooks_only",
+                    value: toml_edit::value(true),
+                    // The one edit here that overwrites. (2) is an administrator's
+                    // own content — a `managed_dir` already pointing somewhere is
+                    // *their* hooks directory, and clobbering it would break hooks
+                    // argus knows nothing about, so it is left alone and reported.
+                    // This is argus's enforcement pin, and re-running the install
+                    // is the documented repair for finding it flipped, exactly as
+                    // it is for Claude Code's pinned settings.
+                    absent: false,
+                    only_if_absent: false,
+                    ours_markers: vec!["true".to_string()],
+                    must_carry: vec![Required {
+                        what: "allow_managed_hooks_only = true".into(),
+                        needle: "true".into(),
+                        present: true,
+                    }],
+                    retired_argv: None,
+                }
             }],
         },
     ]
@@ -205,8 +224,8 @@ impl Harness for Codex {
                 pinned: Vec::new(),
             }];
         }
-        if let Scope::Managed(platform) = scope {
-            return managed_artifacts(d, platform);
+        if let Scope::Managed { platform, only } = scope {
+            return managed_artifacts(d, platform, only);
         }
         // Sourced from config so Codex's OTLP target and the daemon's actual
         // listen address can't drift apart.
@@ -270,6 +289,7 @@ impl Harness for Codex {
                     TomlEditOp {
                         key: "notify",
                         value: toml_edit::Item::None,
+                        absent: false,
                         only_if_absent: true,
                         ours_markers: vec![],
                         must_carry: vec![],
@@ -278,6 +298,7 @@ impl Harness for Codex {
                     TomlEditOp {
                         key: "otel",
                         value: toml_edit::Item::Table(otel),
+                        absent: false,
                         only_if_absent: true,
                         ours_markers: markers,
                         must_carry,

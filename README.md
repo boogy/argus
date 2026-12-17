@@ -93,6 +93,7 @@ all three at once:
 | `argus install`                 | this user's config (`~/.claude`, `~/.codex`, …) | the user                |
 | `argus install --project <dir>` | a repository (`<dir>/.codex/hooks.json`)        | anyone who can push     |
 | `argus install --managed`       | an administrator-owned system root              | root/Administrator only |
+| `argus install --managed-only`  | the same, and only managed hooks run            | root/Administrator only |
 
 Full install detail, remote fleet config, and the `--managed` layer file-by-file:
 see [Installation](docs/installation.md).

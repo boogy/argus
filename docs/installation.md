@@ -28,6 +28,7 @@ all three at once:
 | `argus install`                 | this user's config (`~/.claude`, `~/.codex`, …) | the user                |
 | `argus install --project <dir>` | a repository (`<dir>/.codex/hooks.json`)        | anyone who can push     |
 | `argus install --managed`       | an administrator-owned system root              | root/Administrator only |
+| `argus install --managed-only`  | the same, and only managed hooks run            | root/Administrator only |
 
 `--dry-run` prints the plan, and the detection signals behind it, without
 writing anything.
@@ -100,6 +101,27 @@ Wiring is half of it. Pass `--policy <file>` to put the config that decides what
 gets captured, and where it goes, in the same administrator-owned territory —
 see [The policy the layer enforces](#the-policy-the-layer-enforces).
 
+Two modes:
+
+| Command                  | argus's hooks                  | Hooks a user adds |
+| ------------------------ | ------------------------------ | ----------------- |
+| `install --managed`      | machine-wide, cannot be edited | still run         |
+| `install --managed-only` | machine-wide, cannot be edited | do not run        |
+
+Both make Codex run argus's hooks without the one-time `/hooks` trust: Codex
+trusts the hooks of its managed layer. `--managed-only` also writes the
+restriction to managed hooks (Claude Code `allowManagedHooksOnly`, Codex
+`allow_managed_hooks_only`). `--managed` removes it if an earlier
+`--managed-only` left it, so re-running the install switches the mode.
+Cursor has no such restriction, so the two modes are the same for Cursor.
+
+Keep the user-scope `argus install` beside either mode. It still writes what
+the managed layer does not: Codex's `[otel]` and the tools with no managed
+layer. For a tool that has argus's hooks machine-wide, it removes argus's
+entries from the user's hook file, because a tool that runs both would capture
+every event twice. The user's own entries stay. `check` reports argus entries
+left there.
+
 | Tool        | macOS                                      | Linux               | Windows                        |
 | ----------- | ------------------------------------------ | ------------------- | ------------------------------ |
 | Claude Code | `/Library/Application Support/ClaudeCode/` | `/etc/claude-code/` | `C:\Program Files\ClaudeCode\` |
@@ -120,11 +142,10 @@ two pinned settings.
 
 - `disableAllHooks = false` — the switch that would otherwise turn every hook off
   from a file the user owns. Pinning it is what actually protects capture.
-- `allowManagedHooksOnly = true` — restricts execution to hooks in _this_ file.
-  argus's are in it, so its capture is unaffected. **The user's own hooks stop
-  running.** That is a real cost and a deliberate one: it is what an
-  administrator deploying this layer is asking for, and `check --managed` reports
-  it flipped back rather than letting the posture drift.
+- `allowManagedHooksOnly` — restricts execution to hooks in _this_ file.
+  argus's are in it, so its capture is unaffected. With `--managed-only` it is
+  pinned `true` and **the user's own hooks stop running**. With `--managed` it
+  is pinned absent. Either way `check` reports the other value as drift.
 
 Claude Code also honours three other policy sources: `managed-settings.d/*.json`
 beside that file, a Windows registry policy under
@@ -144,11 +165,13 @@ invisible to the file-based `check`.
    administrator's own hooks directory, and breaking hooks argus knows nothing
    about is worse than reporting the conflict, which is what `check --managed`
    then does.
-3. `requirements.toml` — `allow_managed_hooks_only = true`. Codex's layer
+3. `requirements.toml` — `allow_managed_hooks_only = true`, with
+   `--managed-only` only. Codex's layer
    precedence puts the system `config.toml` below MDM and enterprise-managed
    config, so enforcement has to live in `requirements.toml`; this is the one
    value argus overwrites, and re-running the install is the documented repair
-   for finding it flipped.
+   for finding it flipped. With `--managed` the key must be absent: the install
+   removes it and does not create the file.
 
 (3) tells Codex to run managed hooks _and nothing else_, so writing it before (1)
 exists would leave the machine running no hooks at all — for the length of an
@@ -180,7 +203,9 @@ file is already a per-user path with no administrator equivalent, and the
 opencode and pi extensions are loaded from the user's config directory.
 
 `argus check --managed` verifies the layer and exits `2` if anything is missing
-or flipped. Unlike `--project`, a _missing_ managed artifact is BROKEN rather
+or flipped. Use `argus check --managed-only` for a layer installed with
+`--managed-only`. The daemon's own check reads `[integrity] managed` and
+`managed_only` for the same choice. Unlike `--project`, a _missing_ managed artifact is BROKEN rather
 than silent — passing the flag asserts the layer should be there. Reading it
 needs no privilege, so an MDM compliance script can run it as the logged-in user.
 

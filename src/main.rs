@@ -42,12 +42,18 @@ enum Cmd {
         /// needs its own daemon (socket, OTLP port and buffer are per-user).
         #[arg(long, conflicts_with = "project")]
         managed: bool,
+        /// `--managed`, and also restrict each tool to managed hooks: Codex
+        /// `allow_managed_hooks_only`, Claude Code `allowManagedHooksOnly`.
+        /// Hooks a user adds stop running. Without it they keep running.
+        #[arg(long, conflicts_with_all = ["project", "managed"])]
+        managed_only: bool,
         /// Install this TOML file as the machine-wide config layer
         /// (`/etc/argus/config.toml`, `%ProgramData%\argus\config.toml`).
         /// It outranks both the user's config and remote policy, so whatever
         /// it pins cannot be weakened on the machine. Validated before it is
         /// written: a file the loader would skip is no policy at all.
-        #[arg(long, value_name = "FILE", requires = "managed")]
+        /// Needs `--managed` or `--managed-only`.
+        #[arg(long, value_name = "FILE")]
         policy: Option<std::path::PathBuf>,
     },
     /// Remove argus wiring from tools.
@@ -93,9 +99,14 @@ enum Cmd {
         project: Option<std::path::PathBuf>,
         /// Also verify the machine-wide layer. Unlike `--project`, a missing
         /// managed artifact is BROKEN: passing this asserts the layer should
-        /// be there. Reading it needs no privilege.
+        /// be there. Reading it needs no privilege. Requires the restriction
+        /// to managed hooks absent, as `install --managed` leaves it.
         #[arg(long)]
         managed: bool,
+        /// `--managed`, but require the restriction to managed hooks that
+        /// `install --managed-only` writes.
+        #[arg(long, conflicts_with = "managed")]
+        managed_only: bool,
     },
 }
 
@@ -157,12 +168,20 @@ fn main() -> Result<()> {
             dry_run,
             project,
             managed,
+            managed_only,
             policy,
-        } => match (project, managed) {
-            (Some(root), _) => argus::install::run_project(&root, dry_run)?,
-            (None, true) => argus::install::run_managed(dry_run, policy.as_deref())?,
-            (None, false) => argus::install::run(dry_run)?,
-        },
+        } => {
+            if policy.is_some() && !managed && !managed_only {
+                anyhow::bail!("--policy needs --managed or --managed-only");
+            }
+            match project {
+                Some(root) => argus::install::run_project(&root, dry_run)?,
+                None if managed || managed_only => {
+                    argus::install::run_managed(dry_run, managed_only, policy.as_deref())?
+                }
+                None => argus::install::run(dry_run)?,
+            }
+        }
         Cmd::Uninstall { project, managed } => match (project, managed) {
             (Some(root), _) => argus::install::uninstall_project(&root)?,
             (None, true) => argus::install::uninstall_managed()?,
@@ -182,6 +201,7 @@ fn main() -> Result<()> {
             remote_url,
             project,
             managed,
+            managed_only,
         } => {
             // No flag = check everything.
             let (do_hooks, do_config) = if !hooks && !config {
@@ -196,7 +216,7 @@ fn main() -> Result<()> {
                     do_config,
                     remote_url.as_deref(),
                     project.as_deref(),
-                    managed,
+                    (managed || managed_only).then_some(managed_only),
                 ) {
                     0
                 } else {

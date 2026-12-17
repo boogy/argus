@@ -39,7 +39,8 @@ pub fn run_project(root: &std::path::Path, dry_run: bool) -> Result<()> {
 /// user would wire `/root` and monitor nobody. The harness layer enforces that
 /// centrally: every artifact must land under the system root or the install is
 /// refused.
-pub fn run_managed(dry_run: bool, policy: Option<&std::path::Path>) -> Result<()> {
+/// `only` is `--managed-only`: also restrict each tool to managed hooks.
+pub fn run_managed(dry_run: bool, only: bool, policy: Option<&std::path::Path>) -> Result<()> {
     let platform = crate::detect::Platform::host();
     let root = crate::harness::system_root(platform);
     // A dry run writes nothing, so requiring privilege to *preview* the plan
@@ -63,7 +64,7 @@ pub fn run_managed(dry_run: bool, policy: Option<&std::path::Path>) -> Result<()
     if let Some(src) = policy {
         install_policy(&root.path, platform, src, dry_run)?;
     }
-    crate::harness::install_managed(&root.path, platform, dry_run)
+    crate::harness::install_managed(&root.path, platform, only, dry_run)
 }
 
 /// Put an operator's config file where no ordinary account can edit it.
@@ -1563,7 +1564,9 @@ mod tests {
         // The one restriction that is *not* a finding: argus wired into the
         // managed layer is unaffected by a rule that keeps only managed hooks.
         // Reporting it would fire on every host `install --managed` has run on.
-        crate::install::run_managed(false, None).unwrap();
+        crate::install::run_managed(false, true, None).unwrap();
+        // The user install then takes out its own entries, now duplicates.
+        run(false).unwrap();
         let mut doc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&managed).unwrap()).unwrap();
         assert_eq!(doc["allowManagedHooksOnly"], json!(true));
@@ -1650,7 +1653,8 @@ mod tests {
         // The restriction argus survives: once its hooks are the machine-wide
         // ones, keeping only machine-wide hooks changes nothing about capture,
         // and reporting it would fire on every host `install --managed` ran on.
-        crate::install::run_managed(false, None).unwrap();
+        crate::install::run_managed(false, true, None).unwrap();
+        run(false).unwrap();
         assert!(
             std::fs::read_to_string(&sys_req)
                 .unwrap()
@@ -1674,6 +1678,79 @@ mod tests {
         std::fs::write(&sys_cfg, format!("{cfg}\n[features]\nhooks = false\n")).unwrap();
         let f = finding(home.path());
         assert!(!f.ok && f.detail.contains("wired or not"), "{f:?}");
+
+        unsafe { std::env::remove_var(crate::harness::SYSTEM_ROOT_ENV) };
+    }
+
+    /// Without `allow_managed_hooks_only`, a tool runs the user's hooks beside
+    /// the managed ones, so an argus entry in both is every event captured
+    /// twice. Once a tool is wired machine-wide, the user install takes its
+    /// own argus entries out and leaves everything else in the user scope:
+    /// the user's own hooks, Codex's `[otel]`, the tools with no managed layer.
+    #[test]
+    fn a_user_install_leaves_hooks_the_machine_wide_layer_already_runs() {
+        let home = fake_home();
+        fake_bin(home.path());
+        let root = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var(crate::harness::SYSTEM_ROOT_ENV, root.path()) };
+        let codex_hooks = home.path().join(".codex/hooks.json");
+        let claude = home.path().join(".claude/settings.json");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+        let finding = |tool: &str| {
+            crate::integrity::check(home.path())
+                .into_iter()
+                .find(|f| f.tool == tool)
+                .unwrap()
+        };
+
+        // A fleet host before the migration: user scope only, and a hook the
+        // user wrote themselves beside argus's.
+        run(false).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&read(&codex_hooks)).unwrap();
+        doc["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"hooks": [{"type": "command", "command": "/usr/bin/true"}]}));
+        std::fs::write(&codex_hooks, doc.to_string()).unwrap();
+
+        crate::install::run_managed(false, false, None).unwrap();
+        for tool in ["codex", "claude-code"] {
+            let f = finding(tool);
+            assert!(!f.ok && f.detail.contains("twice"), "{tool}: {f:?}");
+        }
+
+        run(false).unwrap();
+        assert!(
+            !read(&codex_hooks).contains("_argus"),
+            "{}",
+            read(&codex_hooks)
+        );
+        assert!(
+            read(&codex_hooks).contains("/usr/bin/true"),
+            "the user's hook"
+        );
+        assert!(!read(&claude).contains("_argus"), "{}", read(&claude));
+        assert!(
+            read(&home.path().join(".codex/config.toml")).contains("[otel]"),
+            "Codex exports through the user layer only"
+        );
+        assert!(read(&home.path().join(".config/opencode/plugin/argus.ts")).contains("argus"));
+        for tool in ["codex", "claude-code"] {
+            assert!(finding(tool).ok, "{tool}: {:?}", finding(tool));
+        }
+
+        // A user-layer `disableAllHooks` stops the user's hooks only; argus's
+        // run from the policy file, so it is no longer argus's finding.
+        std::fs::write(&claude, r#"{"disableAllHooks": true}"#).unwrap();
+        assert!(finding("claude-code").ok, "{:?}", finding("claude-code"));
+        std::fs::remove_file(&claude).unwrap();
+
+        // The machine-wide layer removed: the user install wires them again.
+        crate::harness::uninstall_managed(root.path(), crate::detect::Platform::host()).unwrap();
+        assert!(!finding("codex").ok);
+        run(false).unwrap();
+        assert!(read(&codex_hooks).contains("_argus"));
+        assert!(finding("codex").ok, "{:?}", finding("codex"));
 
         unsafe { std::env::remove_var(crate::harness::SYSTEM_ROOT_ENV) };
     }
@@ -1902,7 +1979,7 @@ mod tests {
         // since it is process-global.
         #[cfg(unix)]
         let prev = unsafe { libc::umask(0o077) };
-        run_managed(false, Some(&src)).unwrap();
+        run_managed(false, true, Some(&src)).unwrap();
         #[cfg(unix)]
         unsafe {
             libc::umask(prev)
@@ -1961,7 +2038,7 @@ mod tests {
             ("[export]\nbatch_size = \"lots\"\n", "schema"),
         ] {
             std::fs::write(&src, body).unwrap();
-            let e = run_managed(false, Some(&src)).unwrap_err();
+            let e = run_managed(false, true, Some(&src)).unwrap_err();
             let msg = format!("{e:#}");
             assert!(msg.contains(needle), "{msg}");
             assert!(!dest.exists(), "{body:?} was written anyway");
@@ -1973,7 +2050,7 @@ mod tests {
 
         // A file that is not there at all is a typo on the command line, not a
         // reason to wire the machine and hope.
-        let e = run_managed(false, Some(&home.path().join("nope.toml"))).unwrap_err();
+        let e = run_managed(false, true, Some(&home.path().join("nope.toml"))).unwrap_err();
         assert!(format!("{e:#}").contains("cannot read"), "{e:#}");
         unsafe { std::env::remove_var(crate::harness::SYSTEM_ROOT_ENV) };
     }

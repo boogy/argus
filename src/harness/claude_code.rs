@@ -85,18 +85,24 @@ const NPM: &[&str] = &["@anthropic-ai/claude-code"];
 ///   capture, and it is the Claude Code analogue of Codex's pinned feature.
 /// * `allowManagedHooksOnly` restricts execution to hooks from *this* file.
 ///   argus's entries are in it, so its capture is unaffected either way — what
-///   it changes is that the user's own hooks stop running. That is a real cost
-///   and a deliberate one: it is the setting an administrator deploying a
-///   machine-wide layer is asking for, and `check --managed` reports it
-///   flipped rather than letting the posture drift back.
+///   it changes is that the user's own hooks stop running. `--managed-only`
+///   pins it `true`; plain `--managed` pins it absent (`null`), so a user's
+///   own hooks keep running and a restriction added later is a finding.
 ///
 /// Both descriptions are the shipped binary's own: "When true (and set in
 /// managed settings), only hooks from managed settings run. User, project, and
 /// local hooks are ignored."
-fn pinned_settings() -> Vec<(&'static str, serde_json::Value)> {
+fn pinned_settings(only: bool) -> Vec<(&'static str, serde_json::Value)> {
     vec![
         ("disableAllHooks", serde_json::Value::Bool(false)),
-        ("allowManagedHooksOnly", serde_json::Value::Bool(true)),
+        (
+            "allowManagedHooksOnly",
+            if only {
+                serde_json::Value::Bool(true)
+            } else {
+                serde_json::Value::Null
+            },
+        ),
     ]
 }
 
@@ -140,12 +146,12 @@ impl Harness for ClaudeCode {
             // `d.config_home` is the machine-wide directory here, never a home
             // directory — see `harness::managed_detection`, which is the only
             // caller that passes this scope.
-            Scope::Managed(_) => vec![Artifact::JsonHooks {
+            Scope::Managed { only, .. } => vec![Artifact::JsonHooks {
                 path: d.config_home.join("managed-settings.json"),
                 events: EVENTS,
                 shape: HookShape::CommandArray,
                 source: "claude-code",
-                pinned: pinned_settings(),
+                pinned: pinned_settings(only),
             }],
         }
     }
@@ -178,8 +184,10 @@ impl Harness for ClaudeCode {
 
         // The user layer. `disableAllHooks` here does not disable the managed
         // layer, but argus's own entry lives in the user file, so for a
-        // user-scope install it is fatal all the same.
-        if let Some(doc) = read(&d.config_home.join("settings.json"))
+        // user-scope install it is fatal all the same. Not once argus runs
+        // machine-wide: then the user file has no argus entry to stop.
+        if !super::wired_machine_wide(self)
+            && let Some(doc) = read(&d.config_home.join("settings.json"))
             && doc.get("disableAllHooks") == Some(&serde_json::Value::Bool(true))
         {
             out.push(KillSwitch {

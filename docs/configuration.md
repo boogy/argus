@@ -246,6 +246,7 @@ optional; unset keys keep their default.
 | `integrity.enabled`       | `true`            | Periodically re-verify the daemon's own hook/plugin wiring is intact; on by default (security control). A tampered/removed hook emits an `event.type=integrity`, `integrity.status=broken` record at `WARN`. |
 | `integrity.interval_secs` | `3600`            | Wiring self-check interval (floor `30`). Broken findings re-emit each cycle until re-install, so the alert stays live.                                                                                       |
 | `integrity.managed`       | `false`           | Also verify the machine-wide (`--managed`) layer each cycle. Set it where `install --managed` ran: with it on, a missing managed artifact is a finding rather than an unmanaged machine.                      |
+| `integrity.managed_only`  | `false`           | With `integrity.managed`, verify the layer as `install --managed-only` writes it (only managed hooks run). Off: the restriction must be absent, as `install --managed` leaves it.                            |
 | `integrity.binary_sha256` | unset             | The sha256 of the release the fleet deployed, lowercase hex. Set it and every host reports whether the binary it runs is that one. See [notes](#notes-on-specific-keys).                                     |
 
 ### `[health]`
