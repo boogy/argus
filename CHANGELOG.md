@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-18
+
+Fix for the Codex machine-wide layer. On hosts installed with `--managed` or
+`--managed-only`, Codex did not load argus's managed hooks and recorded no
+events.
+
+### 🐛 Fixes
+* **codex:** write the managed hooks to `hooks.json` in the system config
+  directory (#49): `/etc/codex/hooks.json`, or
+  `C:\ProgramData\OpenAI\Codex\hooks.json` on Windows. Codex loads this file
+  and trusts it as managed. argus wrote `hooks/hooks.json` and set
+  `[hooks] managed_dir` in `config.toml` before, and Codex reads neither.
+* **managed:** make the deployed binary root-owned on macOS (#49). The copy
+  kept the owner of the source file. From a user-owned source (a local build or
+  a Homebrew install), that user could replace the binary that the hooks of
+  every account run. `check --managed` reported it as broken.
+
+### ⚠️ Upgrade notes
+* Run `install --managed` (or `--managed-only`) again to write the new Codex
+  file.
+* The old `hooks/hooks.json` and the `[hooks] managed_dir` key in the system
+  `config.toml` have no effect. You can delete them.
+
+### 🔧 CI / Build
+* bump `softprops/action-gh-release` 3.0.5 → 3.0.6 (#46)
+
+### 📦 Dependencies
+* bump `rusqlite` 0.43.0 → 0.44.0 (#48)
+* bump `chrono` 0.4.45 → 0.4.46, `serde` 1.0.229 → 1.0.230, `tokio` 1.54.1 →
+  1.54.2, `tracing` 0.1.44 → 0.1.45 and `tracing-subscriber` 0.3.23 → 0.3.24
+  (#47)
+
+**Full Changelog**: https://github.com/boogy/argus/compare/v0.9.0...v0.9.1
+
 ## [0.9.0] - 2026-12-17
 
 Machine-wide install that keeps the user's own hooks. `install --managed` no
