@@ -1039,6 +1039,21 @@ mod tests {
         );
     }
 
+    /// Cursor reads a `hooks.json` without a `hooks` object as invalid, so
+    /// removing argus's entries keeps an empty one rather than the bare key.
+    #[test]
+    fn cursor_uninstall_keeps_an_empty_hooks_object() {
+        let home = fake_home();
+        std::fs::create_dir_all(home.path().join(".cursor")).unwrap();
+        fake_bin(home.path());
+        run(false).unwrap();
+        uninstall().unwrap();
+        let path = home.path().join(".cursor/hooks.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc, serde_json::json!({"version": 1, "hooks": {}}));
+    }
+
     fn cursor_finding_after(
         home: &std::path::Path,
         edit: impl FnOnce(&mut serde_json::Value),

@@ -1663,7 +1663,7 @@ pub(crate) fn revert(artifact: &Artifact) -> Result<()> {
             events,
             source,
             pinned,
-            ..
+            shape,
         } => {
             let Ok(text) = std::fs::read_to_string(path) else {
                 return Ok(());
@@ -1691,7 +1691,9 @@ pub(crate) fn revert(artifact: &Artifact) -> Result<()> {
                         hooks.remove(ev.name);
                     }
                 }
-                let empty = hooks.is_empty();
+                // Cursor's schema (the flat shape) requires `hooks` beside
+                // `version`, and logs the file as invalid without it.
+                let empty = hooks.is_empty() && matches!(shape, HookShape::CommandArray);
                 if empty {
                     doc.as_object_mut().map(|o| o.remove("hooks"));
                 }
