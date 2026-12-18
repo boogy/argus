@@ -1674,8 +1674,7 @@ mod tests {
             "allow_managed_hooks_only = true\n",
         )
         .unwrap();
-        let cfg = std::fs::read_to_string(&sys_cfg).unwrap();
-        std::fs::write(&sys_cfg, format!("{cfg}\n[features]\nhooks = false\n")).unwrap();
+        std::fs::write(&sys_cfg, "[features]\nhooks = false\n").unwrap();
         let f = finding(home.path());
         assert!(!f.ok && f.detail.contains("wired or not"), "{f:?}");
 

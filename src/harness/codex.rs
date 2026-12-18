@@ -84,15 +84,17 @@ const NOTIFY_TAIL: &[&str] = &["hook", "--source", "codex"];
 /// the weakest layer, not the strongest: anything an administrator needs to be
 /// unarguable goes in `requirements.toml`, which is the enforcement file.
 ///
-/// So the three artifacts are:
+/// So the two artifacts are:
 ///
-/// 1. `hooks/hooks.json` — argus's own entries, inside the managed hooks
-///    directory. This has to exist *before* the setting in (3), or the
-///    machine is left running no hooks at all.
-/// 2. `config.toml` — `[hooks] managed_dir` pointing at that directory.
-///    Windows spells the same setting `windows_managed_dir`, and the binary
-///    reports the two as conflicting, so exactly one is written per platform.
-/// 3. `requirements.toml` — `allow_managed_hooks_only = true`, only for
+/// 1. `hooks.json` — argus's own entries, in the system config directory
+///    itself. Codex loads `hooks.json` from the folder of every config layer,
+///    and trusts the system layer's as managed, so these run without `/hooks`
+///    approval. Codex reads that folder even when its `config.toml` does not
+///    exist, so nothing else has to be written to turn the file on.
+///    (`[hooks] managed_dir` is not that switch: it is a `requirements.toml`
+///    key that names where inline requirement hooks keep their scripts, and
+///    Codex loads no `hooks.json` from it.)
+/// 2. `requirements.toml` — `allow_managed_hooks_only = true`, only for
 ///    `--managed-only`. Plain `--managed` requires the key absent instead and
 ///    removes it: Codex runs managed hooks without `/hooks` trust either way,
 ///    and without the key the hooks a user adds still run beside argus's.
@@ -110,38 +112,14 @@ const NOTIFY_TAIL: &[&str] = &["hook", "--source", "codex"];
 /// config-load failure for every user on the machine — a worse outcome than
 /// the gap. The gap is covered from the other side: [`Codex::kill_switches`]
 /// reports `[features] hooks = false` wherever someone sets it.
-fn managed_artifacts(d: &Detection, platform: Platform, only: bool) -> Vec<Artifact> {
-    let hooks_dir = d.config_home.join("hooks");
-    let key = match platform {
-        Platform::Windows => "windows_managed_dir",
-        Platform::Linux | Platform::MacOS => "managed_dir",
-    };
-    let mut hooks = toml_edit::Table::new();
-    hooks[key] = toml_edit::value(hooks_dir.to_string_lossy().into_owned());
-
+fn managed_artifacts(d: &Detection, only: bool) -> Vec<Artifact> {
     vec![
         Artifact::JsonHooks {
-            path: hooks_dir.join("hooks.json"),
+            path: d.config_home.join("hooks.json"),
             events: EVENTS,
             shape: HookShape::CommandArray,
             source: "codex",
             pinned: Vec::new(),
-        },
-        Artifact::TomlEdit {
-            path: d.config_home.join("config.toml"),
-            edits: vec![TomlEditOp {
-                key: "hooks",
-                value: toml_edit::Item::Table(hooks),
-                absent: false,
-                only_if_absent: true,
-                ours_markers: vec![hooks_dir.to_string_lossy().into_owned()],
-                must_carry: vec![Required {
-                    what: format!("{key} pointing at {}", hooks_dir.display()),
-                    needle: hooks_dir.to_string_lossy().into_owned(),
-                    present: true,
-                }],
-                retired_argv: None,
-            }],
         },
         Artifact::TomlEdit {
             path: d.config_home.join("requirements.toml"),
@@ -161,11 +139,8 @@ fn managed_artifacts(d: &Detection, platform: Platform, only: bool) -> Vec<Artif
                 TomlEditOp {
                     key: "allow_managed_hooks_only",
                     value: toml_edit::value(true),
-                    // The one edit here that overwrites. (2) is an administrator's
-                    // own content — a `managed_dir` already pointing somewhere is
-                    // *their* hooks directory, and clobbering it would break hooks
-                    // argus knows nothing about, so it is left alone and reported.
-                    // This is argus's enforcement pin, and re-running the install
+                    // The one edit here that overwrites: this is argus's
+                    // enforcement pin, and re-running the install
                     // is the documented repair for finding it flipped, exactly as
                     // it is for Claude Code's pinned settings.
                     absent: false,
@@ -224,8 +199,8 @@ impl Harness for Codex {
                 pinned: Vec::new(),
             }];
         }
-        if let Scope::Managed { platform, only } = scope {
-            return managed_artifacts(d, platform, only);
+        if let Scope::Managed { only, .. } = scope {
+            return managed_artifacts(d, only);
         }
         // Sourced from config so Codex's OTLP target and the daemon's actual
         // listen address can't drift apart.
@@ -348,7 +323,7 @@ impl Harness for Codex {
             .map(|m| super::system_root(platform).path.join(m.rel));
 
         let managed_wired = managed.as_ref().is_some_and(|dir| {
-            std::fs::read_to_string(dir.join("hooks").join("hooks.json"))
+            std::fs::read_to_string(dir.join("hooks.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| v.get("hooks").cloned())

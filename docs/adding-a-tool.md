@@ -62,9 +62,8 @@ logic:
   `install --project` stays silent about tools a repository cannot carry.
   `Managed` carries the platform because a machine-wide install is the one case
   where argus writes artifacts for a platform it may not be running on (the
-  round-trip tests sweep all three), and because the layers genuinely differ:
-  Codex spells one setting `managed_dir` on unix and `windows_managed_dir` on
-  Windows. Under `Managed`, `d.config_home` is the _system_ directory — never a
+  round-trip tests sweep all three), and because the layers genuinely differ
+  per OS. Under `Managed`, `d.config_home` is the _system_ directory — never a
   home directory. The command runs under `sudo`, so anything derived from the
   invoking user would resolve to root's home and monitor nobody; the harness
   layer enforces this centrally by refusing any artifact that lands outside the

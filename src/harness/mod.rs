@@ -77,10 +77,7 @@ pub const HARNESSES: &[&dyn Harness] = &[
 /// `Managed` carries the platform it is being resolved for, because a
 /// machine-wide install is the one case where argus writes artifacts for a
 /// platform it may not be running on: the round-trip tests sweep all three
-/// against a fake system root, and the layers genuinely differ per OS (Codex
-/// spells the same setting `managed_dir` on unix and `windows_managed_dir` on
-/// Windows, and setting both is an error). Nothing else can be told apart from
-/// the path alone.
+/// against a fake system root, and the layers genuinely differ per OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     User,
@@ -620,6 +617,12 @@ fn deploy_managed_binary(root: &Path, platform: Platform, dry_run: bool) -> Resu
         // World-readable and world-executable, owner-writable only: every
         // account's hooks run it, no account but root replaces it.
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+        // macOS `copy` clones the file, and a clone made by root keeps the
+        // source's owner: a user-owned build would land as a binary that
+        // account can replace under every other account's hooks.
+        if is_admin() {
+            std::os::unix::fs::chown(&dest, Some(0), Some(0))?;
+        }
     }
     println!("deployed argus to {}", dest.display());
     Ok(dest)
@@ -2913,15 +2916,18 @@ mod tests {
         unsafe { std::env::remove_var(BIN_ENV) };
     }
 
-    /// Codex's machine-wide layer, whose shape differs from Claude Code's in
-    /// every way that matters: three files rather than one, the enforcement in
-    /// a *different* file from the hooks it enforces, and one setting spelled
-    /// differently on Windows.
+    /// Codex's machine-wide layer, whose shape differs from Claude Code's: two
+    /// files rather than one, with the enforcement in a *different* file from
+    /// the hooks it enforces.
     ///
-    /// The ordering assertion is the substantive one. `allow_managed_hooks_only`
-    /// tells Codex to run managed hooks and nothing else, so a run that set it
-    /// before writing `hooks.json` would leave the machine executing no hooks
-    /// at all — the window being a whole install, not an instant.
+    /// The path assertion is the substantive one. Codex loads `hooks.json` from
+    /// the system config directory itself; a file one level down (where argus
+    /// 0.9.0 and older wrote it) is never read, and the host captures nothing.
+    ///
+    /// The ordering assertion matters too. `allow_managed_hooks_only` tells
+    /// Codex to run managed hooks and nothing else, so a run that set it before
+    /// writing `hooks.json` would leave the machine executing no hooks at all —
+    /// the window being a whole install, not an instant.
     #[test]
     fn codexs_managed_layer_round_trips_on_every_platform() {
         let bin = tempfile::tempdir().unwrap();
@@ -2929,22 +2935,16 @@ mod tests {
         unsafe { std::env::set_var(BIN_ENV, &exe) };
         let hs: &[&dyn Harness] = &[&crate::harness::codex::Codex];
 
-        for (p, rel, key) in [
-            (Platform::MacOS, "etc/codex", "managed_dir"),
-            (Platform::Linux, "etc/codex", "managed_dir"),
-            (
-                Platform::Windows,
-                "ProgramData/OpenAI/Codex",
-                "windows_managed_dir",
-            ),
+        for (p, rel) in [
+            (Platform::MacOS, "etc/codex"),
+            (Platform::Linux, "etc/codex"),
+            (Platform::Windows, "ProgramData/OpenAI/Codex"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let base = root.path().join(rel);
-            let hooks = base.join("hooks/hooks.json");
-            let config = base.join("config.toml");
+            let hooks = base.join("hooks.json");
             let requirements = base.join("requirements.toml");
 
-            // The hooks must exist before anything says "managed hooks only".
             let order: Vec<PathBuf> = {
                 let d = managed_detection(hs[0], root.path(), p).unwrap();
                 hs[0]
@@ -2959,36 +2959,26 @@ mod tests {
                     .map(|a| artifact_path(a).to_path_buf())
                     .collect()
             };
-            assert_eq!(order[0], hooks, "{p:?}: hooks are not written first");
-            assert_eq!(order.last().unwrap(), &requirements, "{p:?}");
+            assert_eq!(order, [hooks.clone(), requirements.clone()], "{p:?}");
 
             install_managed_in(hs, root.path(), p, true, false).unwrap();
-            let cfg = std::fs::read_to_string(&config).unwrap();
-            assert!(cfg.contains(key), "{p:?}: {key} missing from {cfg}");
+            assert!(hooks.exists(), "{p:?}: no hooks at {}", hooks.display());
             assert!(
-                !cfg.contains(if key == "managed_dir" {
-                    "windows_managed_dir"
-                } else {
-                    "\nmanaged_dir"
-                }),
-                "{p:?}: both spellings written, which Codex reports as a conflict: {cfg}"
+                !base.join("hooks/hooks.json").exists(),
+                "{p:?}: hooks written where Codex does not read them"
             );
+            // The per-user receiver token has no business in a machine-wide
+            // file, and the layer needs nothing from `config.toml`.
+            assert!(!base.join("config.toml").exists(), "{p:?}");
             let req = std::fs::read_to_string(&requirements).unwrap();
             assert!(req.contains("allow_managed_hooks_only"), "{p:?}: {req}");
-            // The per-user receiver token has no business in a machine-wide
-            // file, and neither does wiring that can only be right for one
-            // account.
-            assert!(!cfg.contains("otel") && !cfg.contains("notify"), "{p:?}");
-            assert!(hooks.exists(), "{p:?}: no hooks at {}", hooks.display());
 
             let checked = check_managed_in(hs, root.path(), p, true);
             assert_eq!(checked.len(), 2, "{p:?}: {checked:?}");
             assert!(checked.iter().all(|f| f.ok), "{p:?}: {checked:?}");
 
-            // Each file on its own is enough to break the layer, and each has
-            // to say so — the hooks are useless unpointed-at, and the pointer
-            // is useless with nothing to point at.
-            for victim in [&hooks, &config, &requirements] {
+            // Each file on its own is enough to break the layer.
+            for victim in [&hooks, &requirements] {
                 let saved = std::fs::read_to_string(victim).unwrap();
                 std::fs::remove_file(victim).unwrap();
                 let f = check_managed_in(hs, root.path(), p, true);
@@ -3010,26 +3000,10 @@ mod tests {
             install_managed_in(hs, root.path(), p, true, false).unwrap();
             assert!(check_managed_in(hs, root.path(), p, true)[0].ok, "{p:?}");
 
-            // An administrator's own managed hooks directory is their content,
-            // not argus's to overwrite: it survives, and is reported instead.
-            std::fs::write(&config, format!("[hooks]\n{key} = \"/opt/theirs\"\n")).unwrap();
-            install_managed_in(hs, root.path(), p, true, false).unwrap();
-            let cfg = std::fs::read_to_string(&config).unwrap();
-            assert!(
-                cfg.contains("/opt/theirs"),
-                "{p:?}: clobbered their hooks: {cfg}"
-            );
-            assert!(
-                !check_managed_in(hs, root.path(), p, true)[0].ok,
-                "{p:?}: {cfg}"
-            );
-            std::fs::remove_file(&config).unwrap();
-            install_managed_in(hs, root.path(), p, true, false).unwrap();
-
             uninstall_managed_in(hs, root.path(), p).unwrap();
             assert!(
-                !std::fs::read_to_string(&config).unwrap().contains(key),
-                "{p:?}: the managed pointer outlived the hooks it pointed at"
+                !std::fs::read_to_string(&hooks).unwrap().contains("argus"),
+                "{p:?}: wiring left behind"
             );
             assert!(
                 !std::fs::read_to_string(&requirements)
@@ -3087,7 +3061,7 @@ mod tests {
                 !requirements.exists(),
                 "{p:?}: a requirements.toml with nothing to require"
             );
-            assert!(root.path().join(codex).join("hooks/hooks.json").exists());
+            assert!(root.path().join(codex).join("hooks.json").exists());
             assert!(healthy(false), "{p:?}");
             assert!(
                 !healthy(true),

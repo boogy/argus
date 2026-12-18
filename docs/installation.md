@@ -133,9 +133,9 @@ That's how these two surprises were found:
 
 - **macOS Codex uses `/etc/codex`**, like Linux — there is no
   `Library/Application Support` location on macOS.
-- **The same Codex setting has two names**: `managed_dir` on unix,
-  `windows_managed_dir` on Windows. The binary treats both being set at once
-  as a conflict.
+- **Codex's `managed_dir` doesn't select a hooks file.** It is a
+  `requirements.toml` key for the scripts of inline requirement hooks. Codex
+  loads `hooks.json` from the system directory itself.
 
 **Claude Code** gets one file, `managed-settings.json`: argus's hook entries plus
 two pinned settings.
@@ -157,15 +157,14 @@ writes only the `managed-settings.json` file. An MDM that can set a policy
 key doesn't need argus to set it, and a registry value argus wrote would be
 invisible to the file-based `check`.
 
-**Codex** gets three files, and the order they are written in matters:
+**Codex** gets two files, and the order they are written in matters:
 
-1. `hooks/hooks.json` — argus's entries, inside the managed hooks directory.
-2. `config.toml` — `[hooks] managed_dir` (or `windows_managed_dir`) pointing at
-   that directory. Written **only if absent**: a `managed_dir` already set is an
-   administrator's own hooks directory, and breaking hooks argus knows nothing
-   about is worse than reporting the conflict, which is what `check --managed`
-   then does.
-3. `requirements.toml` — `allow_managed_hooks_only = true`, with
+1. `hooks.json` — argus's entries, in the system directory itself
+   (`/etc/codex/hooks.json`, `C:\ProgramData\OpenAI\Codex\hooks.json`). Codex
+   loads the `hooks.json` of each config layer and trusts the system layer's
+   as managed, so these hooks run without `/hooks` approval. The system
+   `config.toml` doesn't have to exist.
+2. `requirements.toml` — `allow_managed_hooks_only = true`, with
    `--managed-only` only. Codex's layer
    precedence puts the system `config.toml` below MDM and enterprise-managed
    config, so enforcement has to live in `requirements.toml`; this is the one
@@ -173,9 +172,14 @@ invisible to the file-based `check`.
    for finding it flipped. With `--managed` the key must be absent: the install
    removes it and does not create the file.
 
-(3) tells Codex to run managed hooks _and nothing else_, so writing it before (1)
+(2) tells Codex to run managed hooks _and nothing else_, so writing it before (1)
 exists would leave the machine running no hooks at all — for the length of an
 install, not an instant. Hence the order, which is asserted by a test.
+
+argus 0.9.0 and older wrote the hooks to `hooks/hooks.json` and pointed
+`config.toml` `[hooks] managed_dir` at it. Codex reads neither, so those hosts
+captured no Codex events. Re-run `install --managed` to write the right file.
+The old file and key have no effect; delete them by hand if you want.
 
 Two things are deliberately **not** written into Codex's managed layer:
 
