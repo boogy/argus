@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-18
+
+Fixes for the user install on hosts with a machine-wide layer. Claude Code
+captured no events where server-managed settings shadow the managed file.
+
+### 🐛 Fixes
+* **claude-code:** keep the user hooks when server-managed settings shadow
+  `managed-settings.json` (#51). By default Claude Code applies only its
+  highest managed source. Server-managed settings (claude.ai admin console)
+  rank first, so with any setting there and no
+  `"managedSourcesBehavior": "merge"`, Claude Code ignores the file and
+  argus's hooks in it. The user install removed the user hooks anyway. It now
+  reads `~/.claude/remote-settings.json`, keeps the user hooks in that case,
+  and says why.
+* **cursor:** keep an empty `hooks` object when argus's entries are removed
+  (#51). Cursor logged `~/.cursor/hooks.json` as invalid without it.
+
+### ⚠️ Upgrade notes
+* To let Claude Code run argus's machine-wide hooks, add
+  `"managedSourcesBehavior": "merge"` to the server-managed settings (Claude
+  Code 2.1.242 or later). Without it, argus keeps the hooks in the user scope.
+* argus does not read an MDM plist or an HKLM policy for Claude Code. These
+  also outrank `managed-settings.json`.
+* A `~/.cursor/hooks.json` that 0.9.1 left as `{"version": 1}` is not
+  repaired. Add `"hooks": {}` to it, or delete it.
+
+**Full Changelog**: https://github.com/boogy/argus/compare/v0.9.1...v0.9.2
+
 ## [0.9.1] - 2026-12-18
 
 Fix for the Codex machine-wide layer. On hosts installed with `--managed` or
