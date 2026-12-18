@@ -1039,6 +1039,21 @@ mod tests {
         );
     }
 
+    /// Cursor reads a `hooks.json` without a `hooks` object as invalid, so
+    /// removing argus's entries keeps an empty one rather than the bare key.
+    #[test]
+    fn cursor_uninstall_keeps_an_empty_hooks_object() {
+        let home = fake_home();
+        std::fs::create_dir_all(home.path().join(".cursor")).unwrap();
+        fake_bin(home.path());
+        run(false).unwrap();
+        uninstall().unwrap();
+        let path = home.path().join(".cursor/hooks.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc, serde_json::json!({"version": 1, "hooks": {}}));
+    }
+
     fn cursor_finding_after(
         home: &std::path::Path,
         edit: impl FnOnce(&mut serde_json::Value),
@@ -1737,6 +1752,24 @@ mod tests {
         for tool in ["codex", "claude-code"] {
             assert!(finding(tool).ok, "{tool}: {:?}", finding(tool));
         }
+
+        // Server-managed settings outrank the file, and without `merge` Claude
+        // Code ignores it: argus's hooks there never run, so the user's stay.
+        let remote = home.path().join(".claude/remote-settings.json");
+        std::fs::write(&remote, r#"{"channelsEnabled": true}"#).unwrap();
+        run(false).unwrap();
+        assert!(read(&claude).contains("_argus"), "{}", read(&claude));
+        assert!(finding("claude-code").ok, "{:?}", finding("claude-code"));
+        // With `merge` the file applies again, and the user entries go.
+        std::fs::write(
+            &remote,
+            r#"{"channelsEnabled": true, "managedSourcesBehavior": "merge"}"#,
+        )
+        .unwrap();
+        assert!(!finding("claude-code").ok, "{:?}", finding("claude-code"));
+        run(false).unwrap();
+        assert!(!read(&claude).contains("_argus"), "{}", read(&claude));
+        std::fs::remove_file(&remote).unwrap();
 
         // A user-layer `disableAllHooks` stops the user's hooks only; argus's
         // run from the policy file, so it is no longer argus's finding.

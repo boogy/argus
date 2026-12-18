@@ -157,6 +157,15 @@ writes only the `managed-settings.json` file. An MDM that can set a policy
 key doesn't need argus to set it, and a registry value argus wrote would be
 invisible to the file-based `check`.
 
+By default Claude Code applies only its highest managed source. Server-managed
+settings from the claude.ai admin console rank first. If they contain any
+setting, Claude Code ignores `managed-settings.json`, argus's hooks included.
+To apply both, add `"managedSourcesBehavior": "merge"` to the server-managed
+settings (Claude Code 2.1.242 or later). Until then, the user install sees the
+server settings in `~/.claude/remote-settings.json` and keeps argus's hooks in
+the user's `settings.json`. argus doesn't read an MDM plist or an HKLM policy,
+which also outrank the file.
+
 **Codex** gets two files, and the order they are written in matters:
 
 1. `hooks.json` — argus's entries, in the system directory itself

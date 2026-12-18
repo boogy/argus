@@ -444,6 +444,11 @@ pub trait Harness: Sync {
     fn kill_switches(&self, _d: &Detection) -> Vec<KillSwitch> {
         Vec::new()
     }
+    /// Why the tool ignores its machine-wide layer for this user, if it does.
+    /// Then argus's hooks there never run, and the user scope must keep its own.
+    fn machine_wide_ignored(&self, _d: &Detection) -> Option<String> {
+        None
+    }
     fn parse(&self, env: &Envelope, cfg: &CaptureCfg) -> Vec<Event>;
 }
 
@@ -882,11 +887,15 @@ fn is_ours(entry: &Value, source: &str) -> bool {
 // Generic install / uninstall / check
 // ---------------------------------------------------------------------------
 
-/// Whether argus's hooks for `h` are in its machine-wide hooks file here.
+/// Whether argus's hooks for `h` are in its machine-wide hooks file here, and
+/// the tool applies that file for the user `d` was detected for.
 ///
 /// Then the tool already runs them, and an argus entry in the user's file too
 /// is every event captured twice — so the user scope leaves that file alone.
-pub(crate) fn wired_machine_wide(h: &dyn Harness) -> bool {
+pub(crate) fn wired_machine_wide(h: &dyn Harness, d: &Detection) -> bool {
+    if h.machine_wide_ignored(d).is_some() {
+        return false;
+    }
     let platform = Platform::host();
     let root = system_root(platform).path;
     let Some(d) = managed_detection(h, &root, platform) else {
@@ -944,7 +953,13 @@ pub fn install(home: &Path, dry_run: bool) -> Result<()> {
         // under `config_home`. What matters is that the writers are the *only*
         // thing that creates it, so a dry run — which returns before all of
         // them — still leaves the disk exactly as it found it.
-        let machine_wide = wired_machine_wide(h);
+        let machine_wide = wired_machine_wide(h, &d);
+        if let Some(why) = h.machine_wide_ignored(&d) {
+            println!(
+                "{} ignores its machine-wide layer ({why}); keeping argus hooks in the user scope",
+                h.display_name()
+            );
+        }
         let (dupes, rest): (Vec<_>, Vec<_>) = h
             .artifacts(&d, Scope::User)
             .into_iter()
@@ -1648,7 +1663,7 @@ pub(crate) fn revert(artifact: &Artifact) -> Result<()> {
             events,
             source,
             pinned,
-            ..
+            shape,
         } => {
             let Ok(text) = std::fs::read_to_string(path) else {
                 return Ok(());
@@ -1676,7 +1691,9 @@ pub(crate) fn revert(artifact: &Artifact) -> Result<()> {
                         hooks.remove(ev.name);
                     }
                 }
-                let empty = hooks.is_empty();
+                // Cursor's schema (the flat shape) requires `hooks` beside
+                // `version`, and logs the file as invalid without it.
+                let empty = hooks.is_empty() && matches!(shape, HookShape::CommandArray);
                 if empty {
                     doc.as_object_mut().map(|o| o.remove("hooks"));
                 }
@@ -1740,7 +1757,7 @@ pub fn check(home: &Path) -> Vec<Finding> {
             continue;
         };
         let mut problems = Vec::new();
-        let machine_wide = wired_machine_wide(h);
+        let machine_wide = wired_machine_wide(h, &d);
         for artifact in h.artifacts(&d, Scope::User) {
             let result = match &artifact {
                 Artifact::JsonHooks { path, source, .. } if machine_wide => {
