@@ -1738,6 +1738,24 @@ mod tests {
             assert!(finding(tool).ok, "{tool}: {:?}", finding(tool));
         }
 
+        // Server-managed settings outrank the file, and without `merge` Claude
+        // Code ignores it: argus's hooks there never run, so the user's stay.
+        let remote = home.path().join(".claude/remote-settings.json");
+        std::fs::write(&remote, r#"{"channelsEnabled": true}"#).unwrap();
+        run(false).unwrap();
+        assert!(read(&claude).contains("_argus"), "{}", read(&claude));
+        assert!(finding("claude-code").ok, "{:?}", finding("claude-code"));
+        // With `merge` the file applies again, and the user entries go.
+        std::fs::write(
+            &remote,
+            r#"{"channelsEnabled": true, "managedSourcesBehavior": "merge"}"#,
+        )
+        .unwrap();
+        assert!(!finding("claude-code").ok, "{:?}", finding("claude-code"));
+        run(false).unwrap();
+        assert!(!read(&claude).contains("_argus"), "{}", read(&claude));
+        std::fs::remove_file(&remote).unwrap();
+
         // A user-layer `disableAllHooks` stops the user's hooks only; argus's
         // run from the policy file, so it is no longer argus's finding.
         std::fs::write(&claude, r#"{"disableAllHooks": true}"#).unwrap();

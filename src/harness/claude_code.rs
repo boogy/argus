@@ -186,7 +186,7 @@ impl Harness for ClaudeCode {
         // layer, but argus's own entry lives in the user file, so for a
         // user-scope install it is fatal all the same. Not once argus runs
         // machine-wide: then the user file has no argus entry to stop.
-        if !super::wired_machine_wide(self)
+        if !super::wired_machine_wide(self, d)
             && let Some(doc) = read(&d.config_home.join("settings.json"))
             && doc.get("disableAllHooks") == Some(&serde_json::Value::Bool(true))
         {
@@ -271,6 +271,30 @@ impl Harness for ClaudeCode {
             }
         }
         out
+    }
+
+    /// Claude Code applies only its highest managed source by default. Server
+    /// settings from the claude.ai admin console rank first, so with any policy
+    /// key there the machine-wide `managed-settings.json` (and argus's hooks in
+    /// it) is ignored — unless that same source sets
+    /// `managedSourcesBehavior = "merge"`.
+    // ponytail: reads only the server cache. An MDM plist or HKLM policy ranks
+    // above the file too; read them if a fleet delivers Claude Code policy so.
+    fn machine_wide_ignored(&self, d: &Detection) -> Option<String> {
+        let path = d.config_home.join("remote-settings.json");
+        let doc: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        // The two keys the docs exclude from "delivers a policy".
+        let policy = doc
+            .keys()
+            .any(|k| k != "managedSourcesBehavior" && k != "wslInheritsWindowsSettings");
+        let merge = doc.get("managedSourcesBehavior").and_then(|v| v.as_str()) == Some("merge");
+        (policy && !merge).then(|| {
+            format!(
+                "server-managed settings in {} take precedence; set \"managedSourcesBehavior\": \"merge\" there",
+                path.display()
+            )
+        })
     }
 
     fn parse(&self, env: &Envelope, cfg: &CaptureCfg) -> Vec<Event> {
