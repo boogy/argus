@@ -617,6 +617,12 @@ fn deploy_managed_binary(root: &Path, platform: Platform, dry_run: bool) -> Resu
         // World-readable and world-executable, owner-writable only: every
         // account's hooks run it, no account but root replaces it.
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+        // macOS `copy` clones the file, and a clone made by root keeps the
+        // source's owner: a user-owned build would land as a binary that
+        // account can replace under every other account's hooks.
+        if is_admin() {
+            std::os::unix::fs::chown(&dest, Some(0), Some(0))?;
+        }
     }
     println!("deployed argus to {}", dest.display());
     Ok(dest)
